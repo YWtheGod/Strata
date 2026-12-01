@@ -14185,6 +14185,14 @@ int main(int argc, char** argv) {
             }
             return n + spill.clear();
         };
+        // NCGEN / NCGENI (parsed in the serve loop): a request that takes the GEN path but is told not to lean on the
+        // conversation cache - it reads its whole prompt, and nothing of its conversation is kept for the next one.
+        // `nocache_request` is this request's flag.  `nocache_live` says the state the session holds now was written by
+        // such a request, so what it holds is neither a source to resume from nor a conversation worth parking.
+        // Declared out here because the park / checkpoint lambdas below and the serve loop both read it; a GEN request
+        // clears the flag, which is what hands the conversation parked before the NCGEN back to it.
+        bool nocache_request = false;
+        bool nocache_live = false;
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
         struct ParkSource {
@@ -14595,6 +14603,10 @@ int main(int argc, char** argv) {
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
             if (o.prompt_cache <= 0 || L < 1) return true;
+            // NCGEN: no turn checkpoint of this request is saved, so its conversation cannot be what the next one
+            // continues from, and none of its K/V goes into a parked image.  (The park of the conversation this
+            // request replaces is a separate decision, made before this request reads its prompt.)
+            if (nocache_request) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
                     c.used = ++check_clock;
@@ -18790,6 +18802,7 @@ int main(int argc, char** argv) {
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
                     live_ok = true;
+                    nocache_live = false;   // a restored session is an ordinary conversation: the next request may park it
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -18805,8 +18818,12 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
-            const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
-            const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
+            // NCGEN / NCGENI are GEN / GENI carrying the no-cache flag (see the loop head): everything after the
+            // command name - max_new, the keys, the token ids, the picture file - is read exactly the same way.
+            const bool ncgen = !bgen_rewritten && line.rfind("NCGEN ", 0) == 0;
+            const bool ncgeni = !bgen_rewritten && line.rfind("NCGENI ", 0) == 0;
+            const bool geni = bgen_rewritten ? bgen_img : (ncgeni || line.rfind("GENI ", 0) == 0);
+            const bool is_gen = bgen_rewritten || geni || ncgen || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
                 refresh_file_tier();
                 if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
@@ -18816,11 +18833,24 @@ int main(int argc, char** argv) {
                 }
             }
             if (!is_gen) {
-                std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
+                std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...> "
+                            "(NCGEN/NCGENI: the same request, without the conversation cache)\n");
                 continue;
             }
+            // The flag belongs to this request; what the session it leaves behind was is recorded when the request
+            // ends (where its conversation becomes the live one), so a line that never generated changes nothing.
+            nocache_request = ncgen || ncgeni;
+            if (nocache_request)
+                std::fprintf(stderr, "strata serve: NCGEN: this request reads no conversation cache (what the session "
+                                     "holds now is %s)\n", nocache_live ? "a no-cache one too" : "a cached one");
+            else if (nocache_live)
+                std::fprintf(stderr, "strata serve: GEN after NCGEN: the session it found was written by a no-cache "
+                                     "request\n");
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
-            const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+            // the number follows the command name: GEN 4, GENI 5, NCGEN 6, NCGENI 7
+            const long long max_new = bgen_rewritten
+                ? 1LL
+                : std::strtoll(line.c_str() + (ncgeni ? 7 : ncgen ? 6 : geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -19278,9 +19308,13 @@ int main(int argc, char** argv) {
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
+            // NCGEN also decides what the request that follows may NOT continue from: the session now holds the
+            // no-cache request's conversation (nocache_live), which is not this conversation's past.  Its own parked
+            // image was written before that request read its prompt, so the match below finds it and the conversation
+            // resumes where it stopped.
             int64_t resume = 0;
             bool from_live = false;
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && want_cvec == cvec_cached && !nocache_request && !nocache_live) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -19294,7 +19328,10 @@ int main(int argc, char** argv) {
             // of a slot's checkpoint this request moved into `checks` (from the slot it is admitted to), -1: none
             int lent_slot = -1;
             int64_t moved_in = -1;
-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
+            // (the live session NCGEN left behind is not this conversation's past, so a slot checkpoint is not
+            // matched against its tokens - the rule of the block above, same reason)
+            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok && !nocache_request &&
+                !nocache_live)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
@@ -19319,7 +19356,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (o.prompt_cache > 0 && req_imgs.empty() && !nocache_request)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -19345,7 +19382,7 @@ int main(int argc, char** argv) {
             // other bits - another encoder start, a CPU encoder that is not bit-reproducible - no longer matches).  The
             // reuse then falls back to a checkpoint before that picture; said once per request, so the log tells this
             // apart from a client that rewrote its history.
-            if (o.prompt_cache > 0 && !req_imgs.empty()) {
+            if (o.prompt_cache > 0 && !req_imgs.empty() && !nocache_request) {
                 int64_t deep = 0;
                 const std::vector<ImgKey>* deep_imgs = nullptr;
                 auto tokens_match = [&](const std::vector<int32_t>& pre) {
@@ -19374,7 +19411,11 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            // NCGEN: nothing parked, on any tier, is a source for this request - an empty Match, so the parked image
+            // the conversation before it wrote stays parked for the GEN that follows (the borrow / take below need a
+            // match deeper than the resume point, which this never is).
+            const auto parked = nocache_request ? strata::core::ConversationCache::Match{}
+                                                : conversations.best(ids, req_imgs, want_cvec);
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
@@ -19388,7 +19429,7 @@ int main(int argc, char** argv) {
             // Only where the slot is the best source (nothing parked holds more) and the turn is short enough
             // (STRATA_SLOT_READ_MAX); pictures, logprobs and a pinned prefix take the usual path.
             if (slot_read && req_slot_read && admit_slot >= 0 && !geni && req_imgs.empty() && req_logprobs < 0 &&
-                req_pin == 0 && !bs[(size_t) admit_slot].partial) {
+                req_pin == 0 && !nocache_request && !bs[(size_t) admit_slot].partial) {
                 const int b = admit_slot;
                 const ConvCheckpoint* rd_ck = nullptr;
                 int64_t rd_from = -1;
@@ -19521,7 +19562,7 @@ int main(int argc, char** argv) {
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (spill_writer && stages.empty() && !nocache_request) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -19550,7 +19591,7 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty() && !nocache_request) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
@@ -19833,7 +19874,11 @@ int main(int argc, char** argv) {
                 }
                 if (!swapped_parked) err.clear();
             }
-            if (borrow && !keep_branch && park_worth) {
+            // NCGEN parks what the session holds before it overwrites it (the flag is that request's, not this one's):
+            // the conversation the no-cache request replaces goes to the cache, so the GEN after it finds it again and
+            // resumes where it stopped.  A no-cache request's own conversation never parks - nocache_live says the state
+            // here was written by one, and parking it would copy a side query into the cache and evict a real chat.
+            if (borrow && !keep_branch && park_worth && !nocache_live) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
                 const bool blocked = conversations.guard_blocked();
@@ -19855,7 +19900,8 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+            } else if (!nocache_live && (!from_live || incoming || slot_source >= 0) && !keep_branch &&
+                       !reply_replaced && park_worth &&
                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -23408,6 +23454,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
+            // NCGEN: the conversation this request left in the session is one the next request must neither continue
+            // from nor park.  A request that left nothing live (a cancelled one before its first window, a prompt
+            // stopped halfway, non-finite logits) is not a no-cache conversation: the next one treats the session as
+            // it always did.
+            nocache_live = nocache_request && live_ok;
             if (nib::config().recheck && nib::any_on() && !cancelled) {
                 // STRATA_EXPERT_NIBBLE_RECHECK=1 (debug): every converted slot's hash again on its own device, against the
                 // hash recorded at load - a path that wrote a slot after the seal is found here

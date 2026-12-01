@@ -814,3 +814,30 @@ On top of `GEN` / `GENI`:
 
 `terminal/tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.
+
+## A request that does not use the conversation cache (`--serve`)
+
+`NCGEN` and `NCGENI` are `GEN` and `GENI` written the same way, for a request that must not lean on the conversation
+cache. Everything after the command name — `max_new`, the sampling keys, the token ids, the picture file — is read
+exactly as for `GEN` / `GENI`.
+
+| Line | Direction | Meaning |
+| --- | --- | --- |
+| `NCGEN <max_new> [keys] <ids>` | in | `GEN`, but the prompt is read from its first token and its conversation is left out of the cache |
+| `NCGENI <max_new> [keys] <file> <ids>` | in | the same with images |
+
+What changes for such a request: it finds no start to continue from (no live session, no checkpoint, no parked
+conversation, no SSD copy), so the whole prompt is read again; it saves no turn checkpoints, and the conversation it
+leaves in the engine is neither restored for a later request nor parked. The conversation it replaces does go to the
+cache, when the cache wants a conversation of that size: the `GEN` that comes after takes it back and continues where
+it stopped. The engine log says what it did (`strata serve: NCGEN: ...`, then `GEN after NCGEN: ...`).
+
+This is for a server that interleaves clients — a side question, a title or a summary request, a probe — between the
+turns of a chat. Without it, the side request overwrites the session and the chat reads its whole prompt again; with
+it, one request pays for its own prefill and the chat keeps its place. Nothing else changes: `GEN` and `GENI` behave
+as before when no `NCGEN` has come, and `--conversation-cache-*`, `--prompt-cache` and the SSD tier keep their meaning.
+
+`terminal/tools/ncgen_gate.py` runs the same requests twice — once with `GEN`, once with the `NCGEN` of the side
+request — and checks that the chat answers come out the same, that the no-cache request reads its whole prompt, and
+that its conversation never parks while the chat's does. It is dry-run by default; `--run` starts both engines
+sequentially and needs the model.
