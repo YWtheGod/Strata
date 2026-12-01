@@ -472,6 +472,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
+| The same two, for a request that must not lean on the conversation cache | `POST /NC/v1/chat/completions`, `POST /NC/v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
@@ -508,6 +509,14 @@ print(r.choices[0].message.content)
   feature is `false`. `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_system_role` and
   `supports_preserve_reasoning` are hints for clients, not a promise that the model follows a request. Zed's llama.cpp provider
   reads this object to offer tools.
+- **`/NC`: a request that does not lean on the conversation cache.** `POST /NC/v1/chat/completions` and `POST /NC/v1/messages`
+  are those two endpoints on a second address - the body, the reply and the errors are the same. Inside, the request goes to the
+  engine as `NCGEN` instead of `GEN` ([BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve)): it
+  reads its whole prompt again, and the conversation it leaves behind is never taken up by a later request. A side question, a
+  title or a probe from another app then costs only its own prompt read, and the chat that comes after it resumes where it
+  stopped. The usual address is unchanged - nothing is asked for unless the path says so. It does not apply to a batch slot
+  (`--batch`, `--parallel`), which goes as `BGEN` and has no no-cache form, nor to the paths the app's shared port allows.
+  Not measured on hardware yet; `terminal/tools/ncgen_gate.py` is the gate for that.
 
 ### Thinking levels: none, low, medium, high
 

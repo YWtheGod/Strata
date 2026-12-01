@@ -5,6 +5,9 @@
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
+`/NC/v1/chat/completions` and `/NC/v1/messages` answer the same two on a second address, and send the engine `NCGEN`
+instead of `GEN`: that request reads its whole prompt again and leaves its conversation out of the cache, so a side
+question between the turns of a chat costs only its own prompt read (docs/BATCHING.md).
 Image generation (optional, when the config has an "images" section): POST /v1/images/generations (OpenAI's shape,
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
@@ -1419,6 +1422,18 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
+    def gen_word(cancel) -> str:
+        """The word that opens the engine's generate line: GEN, or NCGEN for an answer that came in on the server's
+        /NC address (`make_handler` sets the flag on this request's cancel token). The engine reads NCGEN exactly as it
+        reads GEN - the same max_new, the same sampling keys, the same token ids, and GENI's picture file after NCGENI
+        (src/program/generate.cpp) - and the one difference is what it may lean on: NCGEN reads its whole prompt again,
+        takes no live session, checkpoint or parked conversation as a start, saves no turn checkpoints, and leaves
+        behind a conversation that a later request neither restores nor parks, while the conversation it displaced does
+        park. So a side request (a title, a classify, another client's chat) mixed into a serving chat no longer costs
+        that chat its prompt: the GEN after an NCGEN resumes where the chat stopped, instead of reading it over."""
+        return "NCGEN" if getattr(cancel, "_strata_nocache", False) else "GEN"
+
+    @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
@@ -2216,7 +2231,8 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    word = self.gen_word(cancel)              # GEN, or NCGEN for an answer that came in on /NC
+                    head = f"{word}I {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"{word} {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -2758,12 +2774,13 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}"
+        word = self.gen_word(cancel)                              # GEN, or NCGEN for an answer that came in on /NC
+        head = f"{word}I {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
+            f"{word} {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
-            head = "GEN 0 prefill=1"
+            head = f"{word} 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
@@ -7261,6 +7278,7 @@ def make_handler(svc: Service):
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
+        nc = False                                          # this request came in on /NC (see _nc)
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
         def log_message(self, fmt, *args):
@@ -7268,8 +7286,37 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
+            self.nc = False                            # a kept-alive connection starts each request uncached-flagged
             super().handle_one_request()
             self._drain_body()
+
+        def _nc(self) -> bool:
+            """The /NC prefix: `http://host:port/NC` serves the same API as `http://host:port`, one level deeper.  The
+            prefix is taken off `self.path` here, before any route, the CORS check or an alias looks at it, so every
+            handler below sees exactly the path it always saw and answers the same way - the page, /v1/models,
+            /v1/chat/completions, /v1/messages, /v1/responses, and their errors.
+
+            What it does change is one flag on this request (`self.nc`), which the answer path hands to the engine: a
+            request that came in on /NC is sent as NCGEN / NCGENI instead of GEN / GENI, the same generation that reads
+            its whole prompt again and leaves the engine's conversation cache alone, so the next GEN resumes the
+            conversation it interrupted (src/program/generate.cpp)."""
+            if self.path == "/NC":
+                self.path = "/"                        # the address itself, typed into a browser: the same page
+            elif self.path.startswith("/NC/"):
+                self.path = self.path[len("/NC"):]     # "/NC/v1/models" -> "/v1/models"
+            else:
+                return False
+            self.nc = True
+            return True
+
+        def _cancel(self) -> threading.Event:
+            """This request's cancel token, which is also where its /NC flag lives: `StrataEngine.gen_word` reads
+            `_strata_nocache` off it when it builds the engine line.  The flag is per request, so a request on the
+            plain address never carries one and nothing has to be cleared between requests."""
+            cancel = threading.Event()
+            if self.nc:
+                cancel._strata_nocache = True
+            return cancel
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
@@ -7484,6 +7531,7 @@ def make_handler(svc: Service):
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_OPTIONS(self):
+            self._nc()                                # a preflight of /NC/v1/... is a preflight of /v1/...
             # a CORS preflight: no credentials come with it, so no API key; the headers only for cors_origins
             self.send_response(204)
             self._cors()
@@ -7544,6 +7592,7 @@ def make_handler(svc: Service):
             return False
 
         def do_GET(self):
+            self._nc()                                        # /NC/... is the same route one level up
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
@@ -7968,6 +8017,7 @@ def make_handler(svc: Service):
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
         def _post(self):
+            self._nc()                                        # /NC/... is the same route one level up
             if not self._authorized():
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
@@ -8472,7 +8522,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
-            cancel = threading.Event()
+            cancel = self._cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -8566,7 +8616,7 @@ def make_handler(svc: Service):
                 return self._json(e.status, e.body())
             if title is not None:
                 return self._responses_ready(req, title)
-            cancel = threading.Event()
+            cancel = self._cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
@@ -8774,7 +8824,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
-            cancel = threading.Event()
+            cancel = self._cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
