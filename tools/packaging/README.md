@@ -104,6 +104,10 @@ When no package matches, `strata serve` ends with exit 5 and "No engine for this
 everything is a warning: `strata launch` says it could not find an engine, asks whether to go on, downloads the model and ends with
 the next step (exit 0, nothing started). The app shows the same warning with an "Update engine" button in Settings.
 `packaging/package_engine.py` makes a local package from a build folder.
+`packaging/package_control_local.py` does the same for one PC: the official payload and its own cp312
+`site-packages` stay as they are, only the interpreter is swapped for the machine's CPython (four-segment
+version, so it ranks above the official build it was made from; `--check <version>` re-verifies an installed
+one). The build arms it pairs with are in [../hip-local/README.md](../hip-local/README.md).
 
 **No acquisition at run time.** `STRATA_NO_ACQUIRE=1` (set by the Tauri shell for the host, and by the host for Control) makes
 `strata_control/acquisition.py` refuse pip, downloads and compiles. On the host side `server/acquisition.mjs` refuses the llama.cpp

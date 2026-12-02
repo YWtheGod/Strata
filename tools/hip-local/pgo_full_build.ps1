@@ -1,0 +1,306 @@
+<#
+pgo_full_build.ps1 -- one pass of the profile-guided engine build, end to end, on this machine.
+
+  .\pgo_full_build.ps1                        # the whole thing, build number .37
+  .\pgo_full_build.ps1 -BuildNumber 38        # next arm
+  .\pgo_full_build.ps1 -From collect          # resume: stage 1 is already built and packaged
+  .\pgo_full_build.ps1 -Lto                   # stage 2 with ThinLTO on top of the profile (unmeasured)
+  .\pgo_full_build.ps1 -DryRun                # preflight and the plan only: writes nothing, builds nothing,
+                                              # stops nothing - run this first to check the version and paths
+
+What it does, in order:
+  version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber
+  stage1    build_hip_pgo1.ps1: instrumented build (-fprofile-generate), host flags -march=znver4, gfx1101
+  package1  add_local_build.ps1: that build goes into Strata's engine library as a -local package, so the
+            sample is collected from the SAME instance folder you would activate, not from a build folder
+  collect   pgo_agent_probe.py: starts the packaged engine the way serve/server.py does (args from
+            the launch profile), sends one GEN per prompt with the pack tokenizer, reads to DONE, then QUITs and
+            waits for the exit - the exit is what writes the .profraw
+  merge     pgo_merge.ps1: the .profraw files -> one combined.profdata
+  stage2    build_hip_pgo2.ps1: the optimized build, -fprofile-use, same hardware flags
+  install   the stage-1 package of that version is removed and the stage-2 build added in its place
+
+Nothing is activated by this script: it leaves the engine pin as it found it and prints how to switch.
+Serving IS stopped (this IQ3_S model alone does not leave room for a second engine on one RX 7800 XT)
+and only restarted with -RestartServe.
+Hardware targeting is fixed by the build scripts: -march=znver4 -mtune=znver4 -O3 -funroll-loops,
+gfx1101 only, STRATA_NATIVE_EXPERTS=ON, STRATA_PORTABLE=OFF.
+#>
+param(
+    [int]$BuildNumber = 37,
+    [string]$Config = '',
+    [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
+    [int]$MaxNew = 512,
+    [ValidateSet('all','version','stage1','package1','collect','merge','stage2','install')]
+    [string]$From = 'all',
+    [switch]$Lto,
+    [switch]$IgnoreSourceDrift,      # build stage 2 even if engine sources are newer than the profile
+    [switch]$DryRun,                 # preflight + the plan, touch nothing (no version write, no build, no serving change)
+    [switch]$RestartServe,
+    [switch]$KeepStage1Package      # keep the instrumented package installed instead of replacing it
+)
+. (Join-Path $PSScriptRoot 'paths.ps1')
+if (-not $Config) { $Config = $RunCfg }
+$Preset = [System.IO.Path]::GetFileNameWithoutExtension($Config)
+
+$ErrorActionPreference = 'Continue'
+$Root  = $Work
+$Src   = (Join-Path $RepoRoot 'engine')
+$EngDir= Join-Path $env:LOCALAPPDATA 'Strata\components\engine'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$Log   = Join-Path $Root "pgo-full-$Stamp.log"
+# Write-Host on purpose: Write-Output here would land in the success stream, and a function that
+# calls Say would then return its own log lines to the caller - a "$code" that is an array of text,
+# which makes every "$code -ne 0" check true and aborts a run that actually succeeded.
+function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
+function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
+
+$stages = 'version','stage1','package1','collect','merge','stage2','install'
+$startIdx = if ($From -eq 'all') { 0 } else { [Array]::IndexOf($stages, $From) }
+function Want([string]$s) { return ([Array]::IndexOf($stages, $s) -ge $startIdx) }
+
+Say "================ pgo_full_build ($($stages -join ' > ')) from: $From"
+Say "engine source  : $Src"
+Say "engine library : $EngDir"
+Say "launch profile : $Config"
+Say "prompts        : $($Prompts -join ' | ') (max-new $MaxNew)"
+
+# ---------- preflight: fail before a 40-minute build, not in the middle of it ----------
+foreach ($need in @("$Src/CMakeLists.txt", $Config, "$PSScriptRoot/build_hip_pgo1.ps1", "$PSScriptRoot/build_hip_pgo2.ps1",
+                    "$PSScriptRoot/add_local_build.ps1", "$PSScriptRoot/pgo_merge.ps1", "$PSScriptRoot/pgo_agent_probe.py")) {
+    if (-not (Test-Path $need)) { Fail "missing $need" }
+}
+foreach ($tool in @('cmake','ninja','git','strata')) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Fail "no $tool on the PATH" }
+}
+$Ctrl = $ControlDir
+$Py = if (Test-Path (Join-Path $Ctrl 'python\python.exe')) { Join-Path $Ctrl 'python\python.exe' } else { 'python' }
+Say "python         : $Py"
+Say "host tuning    : -march=znver4 -mtune=znver4 -O3 -DNDEBUG -funroll-loops; gfx1101; NATIVE_EXPERTS=ON; PORTABLE=OFF"
+
+# ---------- which engine is in use now, so the pin can be put back ----------
+function ActiveEngine {
+    try {
+        $j = & strata components engines --output json 2>$null | Out-String | ConvertFrom-Json
+        $act = $j.families | ForEach-Object { $_.engines } | Where-Object { $_.active } | Select-Object -First 1
+        if ($act) { return $act.folder }
+    } catch { }
+    return ''
+}
+function ServingCount {
+    # Both signals: a profile the launcher knows about, and a strata.exe that is simply running.
+    # The max, because failing to notice a serving engine means two model loads on one card and a
+    # collection that dies in the middle of the model load.
+    $n = 0
+    try { $j = & strata launch --status --output json 2>$null | Out-String | ConvertFrom-Json; $n = @($j.running).Count } catch { }
+    return [Math]::Max($n, @(Get-Process strata -ErrorAction SilentlyContinue).Count)
+}
+$PrevPin = ActiveEngine
+Say "engine in use   : $(if ($PrevPin) { $PrevPin } else { '(none pinned: following updates)' })"
+
+function RunStep([string]$name, [string]$file, [array]$argv) {
+    $stepLog = Join-Path $Root ("pgo-full-{0}-{1}.log" -f $Stamp, $name)
+    Say "--- $name : pwsh -File $file $($argv -join ' ')"
+    # Write-Host, and [int] on the return: nothing else may reach the success stream of this function.
+    & pwsh -NoProfile -File $file @argv 2>&1 | Tee-Object -FilePath $stepLog | ForEach-Object { Write-Host "    $_" }
+    $code = $LASTEXITCODE
+    Say "--- $name exit $code (step log: $stepLog)"
+    return [int]$code
+}
+
+# The stage-1 exe is instrumented, so even `--version` writes a .profraw. Send those to their own
+# folder: the merge only reads pgo-profiles/agent-run, and a stray profraw next to the repo would
+# be collected by hand later and drag argument-parsing-only samples into the profile.
+function VersionProbe([string]$exe) {
+    $ignore = Join-Path $Root 'pgo-profiles/probe-ignore'
+    New-Item -ItemType Directory -Force -Path $ignore | Out-Null
+    $was = $env:LLVM_PROFILE_FILE
+    $env:LLVM_PROFILE_FILE = Join-Path $ignore 'version-probe-%p.profraw'
+    $txt = try { (& $exe --version 2>&1 | Out-String) } catch { "run failed: $($_.Exception.Message)" }
+    if ($null -eq $was) { Remove-Item Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue } else { $env:LLVM_PROFILE_FILE = $was }
+    return ($txt -replace '\s+', ' ').Trim()
+}
+
+# ---------- 1. version: keep x.y.z, force the fourth number ----------
+$Version = ''
+if (Want 'version') {
+    $raw = Get-Content (Join-Path $Src 'CMakeLists.txt') -Raw
+    $m = [regex]::Match($raw, '(?m)^project\(strata VERSION (\d+\.\d+\.\d+)(?:\.(\d+))?')
+    if (-not $m.Success) { Fail "no 'project(strata VERSION x.y.z.n)' in engine/CMakeLists.txt" }
+    $Version = "{0}.{1}" -f $m.Groups[1].Value, $BuildNumber
+    $had = $m.Groups[2].Value
+    Say "version        : $($m.Value.TrimEnd()) -> project(strata VERSION $Version (was $(if ($had) { $had } else { 'no fourth number' })))"
+    if ($m.Value.TrimEnd() -ne "project(strata VERSION $Version") {
+        if ($DryRun) {
+            Say "               : DRY RUN - would rewrite to project(strata VERSION $Version)"
+        } else {
+            $new = [regex]::Replace($raw, '(?m)^project\(strata VERSION \d+\.\d+\.\d+(?:\.\d+)?', "project(strata VERSION $Version")
+            [IO.File]::WriteAllText((Join-Path $Src 'CMakeLists.txt'), $new, (New-Object Text.UTF8Encoding($false)))
+            Say "               : engine/CMakeLists.txt rewritten"
+        }
+    } else { Say "               : already at $Version, left alone" }
+} else {
+    $raw = Get-Content (Join-Path $Src 'CMakeLists.txt') -Raw
+    $m = [regex]::Match($raw, '(?m)^project\(strata VERSION (\d+\.\d+\.\d+)(?:\.(\d+))?')
+    if (-not $m.Success) { Fail "no version line in engine/CMakeLists.txt" }
+    $Version = "{0}.{1}" -f $m.Groups[1].Value, $BuildNumber
+    Say "version        : skipped, assuming $Version (engine/CMakeLists.txt says $($m.Value.TrimEnd()))"
+}
+$Pkg = "$Version-windows-x86_64-hip-local"
+Say "package name   : $Pkg"
+
+if ($DryRun) {
+    Say "================ dry run: nothing was built, packaged, stopped or started"
+    Say ("stage-1 build dir exists   : {0}  ({1})" -f (Test-Path "$Root/build-hip-pgo1/strata.exe"), "$Root/build-hip-pgo1")
+    Say ("stage-2 build dir exists   : {0}  ({1})" -f (Test-Path "$Root/build-hip-pgo2/strata.exe"), "$Root/build-hip-pgo2")
+    Say ("engine package this run    : {0} -> installed: {1}" -f $Pkg, (Test-Path (Join-Path $EngDir "$Pkg\strata.exe")))
+    Say ("profiles already collected : $((@(Get-ChildItem (Join-Path $Root 'pgo-profiles/agent-run') -Filter '*.profraw' -ErrorAction SilentlyContinue)).Count) in pgo-profiles/agent-run"  )
+    Say ("currently serving          : $(ServingCount) engine process(es)")
+    Say "would run, in order:"
+    foreach ($s in $stages) { if (Want $s) { Say "  $s" } else { Say "  $s  (skipped, -From $From)" } }
+    Say "collect would send: $($Prompts -join ' | ') at max-new $MaxNew, engine args from $Config"
+    Say "then: switch to the new arm with   strata components use $Pkg"
+    exit 0
+}
+
+# ---------- 2. stage 1: the instrumented build ----------
+if (Want 'stage1') {
+    $code = RunStep 'stage1' "$PSScriptRoot/build_hip_pgo1.ps1" @()
+    if ($code -ne 0) { Fail "stage 1 failed (exit $code)" }
+    $exe1 = "$Root/build-hip-pgo1/strata.exe"
+    if (-not (Test-Path $exe1)) { Fail "stage 1 reported success but there is no $exe1" }
+    Get-Item $exe1 | ForEach-Object { Say "stage-1 binary : {0:N0} bytes  {1}" -f $_.Length, $_.LastWriteTime }
+    $vtxt = VersionProbe $exe1
+    if ($vtxt -notmatch [regex]::Escape($Version)) {
+        Say "WARN         : stage-1 exe --version says '$($vtxt.Substring(0,[Math]::Min(120,$vtxt.Length)))', expected $Version - not a stop: the build script already scanned the version string inside the binary, and the package name comes from engine/CMakeLists.txt. Check it by hand before serving."
+    } else {
+        Say "stage-1 reports: $($vtxt.Substring(0,[Math]::Min(60,$vtxt.Length)))"
+    }
+}
+
+# ---------- 3. serving is stopped in section 4b, right before collect ----------
+# Not here: a full run compiles stage 1 for ~40 min on the CPU first, and there is no reason to
+# take the card away from the user for that. The collector needs the card, so free it just before it.
+
+# ---------- 4. package stage 1 as a local engine, then sample from that instance ----------
+$RunDir = Join-Path $Root 'pgo-profiles/agent-run'
+if (Want 'package1') {
+    $code = RunStep 'package1' "$PSScriptRoot/add_local_build.ps1" @('-BuildDir', "$Root/build-hip-pgo1")
+    if ($code -ne 0) { Fail "packaging stage 1 failed (exit $code)" }
+    if (-not (Test-Path (Join-Path $EngDir "$Pkg\strata.exe"))) { Fail "expected $EngDir\$Pkg\strata.exe after add-build" }
+    $now = ActiveEngine
+    if ($now -ne $PrevPin) {
+        Say "add-build moved the pin to '$now'; putting it back to '$(if($PrevPin){$PrevPin}else{'newest'})' - the instrumented engine must not become the engine you serve with by accident"
+        $back = if ($PrevPin) { $PrevPin } else { 'newest' }
+        & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+        Say "pin is now       : $(if ($a = ActiveEngine) { $a } else { '(none)' })"
+    }
+}
+
+# ---------- 4b. the collector loads the model itself, so the card must be free ----------
+# Gated on collect, not on package1: `-From collect` skips package1, and a resume that left the
+# serving engine on the card would have the collector die part-way through the model load.
+if (Want 'collect') {
+    $n = ServingCount
+    if ($n -gt 0) {
+        $ws = if ($p = @(Get-Process strata -ErrorAction SilentlyContinue)) { '{0:N0} MB' -f (($p | Measure-Object WorkingSet64 -Sum).Sum/1MB) } else { 'unknown size' }
+        Say "stopping serving: the collector has to load the model by itself, and this card (RX 7800 XT, 16 GB) has no room for a second engine ($ws of engine working set now)"
+        $pinned = ActiveEngine
+        Say "  engine in use before the stop: $(if ($pinned) { $pinned } else { '(none)' }) - pass -RestartServe to bring it back when the run is done"
+        & strata launch --stop --output json 2>&1 | ForEach-Object { "    $_" }
+        for ($i = 0; $i -lt 20; $i++) {
+            if ((ServingCount) -eq 0) { Say "  nothing serving after $($i*3)s"; break }
+            Start-Sleep -Seconds 3
+        }
+        if ((ServingCount) -gt 0) { Fail "still serving after 60 s - the card is still held by an engine, so the collector would die loading the model. Stop it by hand (strata launch --stop) and re-run with -From collect" }
+    } else { Say "serving          : nothing is serving" }
+}
+
+if (Want 'collect') {
+    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+    $collectLog = Join-Path $Root "pgo-full-$Stamp-collect.log"
+    $probeArgs = @((Join-Path $PSScriptRoot 'pgo_agent_probe.py'), '--exe', (Join-Path $EngDir "$Pkg\strata.exe"),
+                   '--config', $Config, '--profile-dir', $RunDir, '--max-new', "$MaxNew",
+                   '--ready-timeout', '2700', '--request-timeout', '1800', '--prompts') + $Prompts
+    Say "--- collect : $Py $($probeArgs -join ' ')"
+    & $Py @probeArgs 2>&1 | Tee-Object -FilePath $collectLog | ForEach-Object { "    $_" }
+    $code = $LASTEXITCODE
+    Say "--- collect exit $code (log: $collectLog)"
+    if ($code -ne 0) { Fail "collection failed (exit $code): no profile, so stage 2 is not built. The stage-1 package stays installed: re-run with -From collect." }
+    Get-ChildItem $RunDir -Filter '*.profraw' | ForEach-Object { Say ("  profraw {0}  {1:N0} bytes" -f $_.Name, $_.Length) }
+}
+
+# ---------- 5. merge and build the optimized arm ----------
+$ProfData = Join-Path $RunDir 'combined.profdata'
+if (Want 'merge') {
+    $code = RunStep 'merge' "$PSScriptRoot/pgo_merge.ps1" @('-ProfileDir', $RunDir, '-Top', '12')
+    if ($code -ne 0) { Fail "merge failed (exit $code)" }
+    if (-not (Test-Path $ProfData)) { Fail "merge wrote no $ProfData" }
+}
+if (Want 'stage2') {
+    $argv = @('-ProfData', $ProfData, '-ProfileDir', $RunDir)
+    if ($Lto) { $argv += '-Lto' }
+    if ($IgnoreSourceDrift) { $argv += '-IgnoreSourceDrift' }
+    $code = RunStep 'stage2' "$PSScriptRoot/build_hip_pgo2.ps1" $argv
+    if ($code -ne 0) { Fail "stage 2 failed (exit $code) - the stage-1 package is still installed" }
+    $vtxt = VersionProbe "$Root/build-hip-pgo2/strata.exe"
+    if ($vtxt -notmatch [regex]::Escape($Version)) {
+        Say "WARN         : stage-2 exe --version says '$($vtxt.Substring(0,[Math]::Min(120,$vtxt.Length)))', expected $Version - check before activating it"
+    } else {
+        Say "stage-2 reports: $($vtxt.Substring(0,[Math]::Min(60,$vtxt.Length)))"
+    }
+}
+
+# ---------- 6. the version slot now holds the optimized build ----------
+if (Want 'install') {
+    if (-not (Test-Path "$Root/build-hip-pgo2/strata.exe")) { Fail "no build-hip-pgo2/strata.exe to install" }
+    if (Test-Path (Join-Path $EngDir $Pkg)) {
+        $now = ActiveEngine
+        if ($now -eq $Pkg) {
+            $back = if ($PrevPin -and $PrevPin -ne $Pkg) { $PrevPin } else { '0.1.70-windows-x86_64-hip-rdna3' }
+            Say "switching away from $Pkg before deleting it: strata components use $back"
+            & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+        }
+        if ($KeepStage1Package) {
+            Say "keeping the stage-1 package $Pkg; the stage-2 build is therefore NOT installed (two packages cannot share a version). Remove it by hand, then -From install."
+        } else {
+            Say "removing the stage-1 package of this version so the slot is free: strata components remove $Pkg"
+            & strata components remove $Pkg --output json 2>&1 | ForEach-Object { "    $_" }
+            if (Test-Path (Join-Path $EngDir $Pkg)) { Fail "$Pkg is still on disk after remove (in use, or a file is locked) - stop anything using it and re-run -From install" }
+        }
+    }
+    if (-not $KeepStage1Package) {
+        $code = RunStep 'install' "$PSScriptRoot/add_local_build.ps1" @('-BuildDir', "$Root/build-hip-pgo2")
+        if ($code -ne 0) { Fail "packaging stage 2 failed (exit $code)" }
+        $man = $null
+        try { $man = Get-Content (Join-Path $EngDir "$Pkg\BUILD.json") -Raw | ConvertFrom-Json } catch { }
+        Say "installed      : $Pkg  pgo=$(if($man){$man.pgo}else{'(BUILD.json unreadable)'})"
+        $now = ActiveEngine
+        if ($now -ne $PrevPin) {
+            $back = if ($PrevPin) { $PrevPin } else { 'newest' }
+            Say "add-build moved the pin to '$now'; restoring '$back'"
+            & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+        }
+    }
+}
+
+if ($RestartServe) {
+    # The launcher, not a hand-built server.py command line: the preset carries the host, the port,
+    # the access rules and the tuning this machine was set up with, and it starts the engine that is
+    # pinned. To serve the new arm, activate it first (strata components use $Pkg) and then restart.
+    Say "restarting serving on preset $Preset with the engine currently in use"
+    & strata launch --preset $Preset --yes --no-tui --output json 2>&1 | ForEach-Object { "    $_" }
+    Say "  the model load takes ~17 min: watch it with  strata launch --status"
+}
+
+Say "================ done"
+Say "stage-1 (instrumented): $Root/build-hip-pgo1/strata.exe"
+Say "profile               : $ProfData"
+Say "stage-2 (optimized)   : $Root/build-hip-pgo2/strata.exe"
+Say "engine library slot   : $EngDir\$Pkg"
+Say "activate it           : strata components use $Pkg    (only while nothing is serving)"
+Say "                        or $PSScriptRoot/switch-local-engine.ps1 with `$LocalPkg = '$Pkg'"
+Say "measure it            : python $Root/pgo_agent_probe.py --exe <that exe> --expect-no-profiles --profile-dir $Root/pgo-profiles/measure-pgo2"
+Say "                        (same prompts, no instrumentation, prints tokens and tok/s per request)"
+Say "log                   : $Log"
+exit 0
