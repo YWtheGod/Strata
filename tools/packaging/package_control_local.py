@@ -20,6 +20,10 @@ What it writes (same layout the app's `stage-control.py` stages, so `strata upda
 `findControl` both accept it): `python/`, `strata.py`, `strata_control/`, `strata_cli/`, `serve/`, `tools/`,
 `setup.py`, `data/`, `VERSION`, `COMMIT`, `BUNDLE.json`. It never touches `active.json`: enabling the local Control
 stays a manual step (see the folder's `HOW-TO-ENABLE.txt`).
+
+With `--repo-terminal` it also lays this checkout's `terminal/` application (strata.py, strata_control/, strata_cli/,
+serve/, tools/, setup.py) over the official payload, so the component runs the code that was built instead of the
+release it was cut from. Without the flag the payload stays byte-identical to the official component's.
 """
 
 from __future__ import annotations
@@ -193,6 +197,31 @@ def run(py: Path, args: list[str], cwd: Path, *, timeout: int = 180, dont_write_
                           cwd=str(cwd), env=env, timeout=timeout)
 
 
+def overlay_repo_terminal(terminal: Path, stage: Path) -> tuple[int, int]:
+    """Replace the payload's application files with this checkout's. A local build should run the source tree it was
+    built from: the NC endpoint, a launcher fix or a server change in `terminal/` otherwise never reaches the running
+    component, because the payload comes from the official release. Only files the payload already carries are
+    replaced — a new file in the checkout is not smuggled in, and tests, fixtures and caches stay the official
+    component's (the release omits them too)."""
+    replaced = skipped = 0
+    for dirpath, dirnames, filenames in os.walk(terminal):
+        rel = Path(dirpath).relative_to(terminal)
+        if rel.parts and rel.parts[0] == "tests":
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES and d != "fixtures"]
+        for name in filenames:
+            if name in SKIP_NAMES or name.startswith("test_") or any(name.endswith(s) for s in SKIP_SUFFIX):
+                continue
+            target = stage / rel / name
+            if target.exists():
+                link_or_copy(Path(dirpath) / name, target)
+                replaced += 1
+            else:
+                skipped += 1
+    return replaced, skipped
+
+
 def precompile(root: Path, py: Path, jobs: int = 0) -> dict:
     """Compile every .py in the component to .pyc with the bundle's own interpreter, so the first start of a command
     does not parse 850 application files and the stdlib. The official archive leaves this to the user's first run;
@@ -282,6 +311,8 @@ def main() -> int:
     ap.add_argument("--archive", action="store_true", help="also write the zip and its manifest (evidence; slow, the folder itself runs)")
     ap.add_argument("--with-pdb", action="store_true", help="keep the interpreter's .pdb debug files")
     ap.add_argument("--no-compile", action="store_true", help="skip the .pyc pass (the official bundles do this)")
+    ap.add_argument("--repo-terminal", action="store_true",
+                    help="replace the payload's application files with this checkout's terminal/ (run the built code)")
     ap.add_argument("--force", action="store_true", help="rebuild over an existing staging or install folder")
     ap.add_argument("--jobs", type=int, default=0, help="compileall jobs (0 = one per cpu)")
     a = ap.parse_args()
@@ -316,6 +347,11 @@ def main() -> int:
     # 1. the official component's application, packages and data, minus its interpreter and whatever it wrote while running
     files, size = mirror(base, stage, skip_top=set(SKIP_TOP))
     print(f"payload   {files} files, {size / 1e6:.1f} MB")
+    # 1b. this checkout's own application, over the payload: the component runs the code that was built, not the
+    #     release it was cut from. Off by default, so a plain build stays byte-identical to the official component.
+    if a.repo_terminal:
+        replaced, skipped = overlay_repo_terminal(REPO / "terminal", stage)
+        print(f"repo      {replaced} application files replaced from terminal/, {skipped} left official (no counterpart)")
     # 2. this machine's interpreter in its place
     kept = mirror_python(prefix, stage / "python", with_pdb=a.with_pdb)
     print(f"python    kept {len(kept['kept'])} top-level names, dropped {', '.join(kept['dropped']) or 'nothing'}")
@@ -343,7 +379,8 @@ def main() -> int:
         "local": {"base": official.get("version"), "base_python": official.get("python"),
                   "built_by": "tools/packaging/package_control_local.py",
                   "built_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-                  "bytecode": None, "start_ms": None, "start_ms_base": None},
+                  "bytecode": None, "start_ms": None, "start_ms_base": None,
+                  "repo_terminal": bool(a.repo_terminal)},
         "python": {"version": identity["version"], "build": f"local:{identity['compiler']}",
                    "sha256": identity["python312_sha256"], "prefix": identity["prefix"],
                    "platform_fix": True},
