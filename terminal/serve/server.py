@@ -754,6 +754,20 @@ class ConvCacheLog:
         return dict(self.state)
 
 
+def conversation_cache_note(start_text: str) -> str:
+    """What a start says when the engine has no conversation cache: /NC keeps a chat's cache only by parking the
+    conversation it displaces, and a cache that is off has nowhere to park it - so the chat's next turn reads its whole
+    prompt again, which looks like /NC having broken the cache.  The engine says why in the line this reads
+    ("strata serve: conversation cache off: not enough free RAM to park conversations"): empty for a cache the engine
+    sized itself, one given with --conversation-cache-mib, and an engine too old to say anything."""
+    if "conversation cache off" not in start_text:
+        return ""
+    return ("/NC: the engine has no conversation cache (not enough free RAM to park a conversation), so an /NC request "
+            "cannot keep the chat's cache: the chat's next turn reads its whole prompt again. Give it room with "
+            "--conversation-cache-mib N and, on a PC with little free RAM, a lower --conversation-cache-min-free-mib N "
+            "in the run config's args")
+
+
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -1002,6 +1016,10 @@ class StrataEngine:
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
+        if log:                             # /NC keeps a chat's cache by parking it: say when this start has no cache
+            nc_note = conversation_cache_note(start_log_text(log, log_start))
+            if nc_note:
+                print(f"[strata] {nc_note}", flush=True)
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):

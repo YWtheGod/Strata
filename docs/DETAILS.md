@@ -521,9 +521,14 @@ print(r.choices[0].message.content)
   engine as `NCGEN` instead of `GEN` ([BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve)): it
   reads its whole prompt again, and the conversation it leaves behind is never taken up by a later request. A side question, a
   title or a probe from another app then costs only its own prompt read, and the chat that comes after it resumes where it
-  stopped. The usual address is unchanged - nothing is asked for unless the path says so. It does not apply to a batch slot
+  stopped. That needs the conversation cache: the chat's conversation goes to it before the side request overwrites the session,
+  and a cache the engine sized from too little free RAM (off) or a park its RAM floor refused keeps nothing - the chat then
+  reads its whole prompt again, and the server says the first case at start.
+  [BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve) has the settings and what a park costs.
+  The usual address is unchanged - nothing is asked for unless the path says so. It does not apply to a batch slot
   (`--batch`, `--parallel`), which goes as `BGEN` and has no no-cache form, nor to the paths the app's shared port allows.
-  Not measured on hardware yet; `terminal/tools/ncgen_gate.py` is the gate for that.
+  Measured on one RX 7800 XT (Qwen3.8-Flash-Next IQ3_S, 63.6 GB of RAM): a 60K-token chat parked in 0.39 s and its next turn
+  after three side requests read 23 tokens instead of 60,556.
 
 ### Thinking levels: none, low, medium, high
 

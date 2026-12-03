@@ -218,5 +218,27 @@ class NcWordOnTheLine(unittest.TestCase):
                           StrataEngine.gen_word(plain)), ("GEN", "NCGEN", "GEN"))
 
 
+class ConversationCacheNote(unittest.TestCase):
+    """A start whose engine has no conversation cache says what that costs /NC: without a cache nothing can park the
+    conversation an /NC request displaces, so the chat's next turn reads its whole prompt again.  A start with a cache
+    (sized by the engine, or given with --conversation-cache-mib) says nothing: /NC works as the docs promise there."""
+
+    OFF = ("strata serve: K/V streaming: 32768 of 131072 cells per QSA layer in VRAM\n"
+           "strata serve: conversation cache off: not enough free RAM to park conversations "
+           "(--conversation-cache-mib N asks for one anyway)\n")
+
+    def test_a_start_without_a_conversation_cache_warns(self):
+        note = srv.conversation_cache_note(self.OFF)
+        self.assertTrue(note)
+        self.assertIn("/NC", note)
+        self.assertIn("conversation-cache-mib", note)
+
+    def test_a_start_with_a_cache_says_nothing(self):
+        for text in ("",
+                     "strata serve: conversation cache sized from the free RAM: 7168 MiB for up to 4 parked conversations\n",
+                     "strata serve: conversation cache: parked 51 tokens in 44.1 ms; parked=1 bytes=236926940\n"):
+            self.assertEqual(srv.conversation_cache_note(text), "", text)
+
+
 if __name__ == "__main__":
     unittest.main()

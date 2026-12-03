@@ -837,6 +837,22 @@ turns of a chat. Without it, the side request overwrites the session and the cha
 it, one request pays for its own prefill and the chat keeps its place. Nothing else changes: `GEN` and `GENI` behave
 as before when no `NCGEN` has come, and `--conversation-cache-*`, `--prompt-cache` and the SSD tier keep their meaning.
 
+**What the chat's place costs.** Keeping it means parking the conversation the `NCGEN` displaces, and a park is host
+RAM: about 0.9 GiB plus the K/V of the tokens parked (14.2 KiB a token with `--kv int8` on Qwen3.8-Flash-Next), plus
+about 113 MiB for every turn checkpoint the image carries. A 60K-token chat with `--prompt-cache 2` parks in a
+1.16 GiB image (measured on one RX 7800 XT, 63.6 GB of RAM, IQ3_S). Two settings decide whether that park can happen:
+
+| Setting | What it does | When it is wrong |
+| --- | --- | --- |
+| `--conversation-cache-mib N` | the RAM budget for parked conversations; the engine sizes it from the free RAM itself and turns it **off** when little is left after the model loads | a 47 GiB model on a 64 GB PC leaves about 2 GiB: the automatic budget is 0, so nothing parks and every `NCGEN` loses the chat (the server says so at start, `[strata] /NC: the engine has no conversation cache ...`) |
+| `--conversation-cache-min-free-mib N` | the RAM a park must leave free (default 2560) | the floor above the model's size can be larger than the park needs, and the engine refuses it ("skip parking (physical RAM admission …)") |
+| `--prompt-cache N` | how many conversation checkpoints are kept, each ~113 MiB, in the live session and in a park | 16 of them make the live session and the image larger than a small PC can park |
+
+On such a PC `--conversation-cache-mib 3072 --conversation-cache-min-free-mib 1024 --prompt-cache 2` gave the chat
+its place back: a 60K-token chat parked in 0.39 s and came back in 0.17 s, and its next turn read 23 tokens instead
+of 60,556 (66 s → 0.6 s, measured on the same machine). The engine log tells the outcome either way: `parked N
+tokens`, `restored N tokens`, and when a park was refused, the reason in `conversation cache: skip parking (...)`.
+
 `terminal/tools/ncgen_gate.py` runs the same requests twice — once with `GEN`, once with the `NCGEN` of the side
 request — and checks that the chat answers come out the same, that the no-cache request reads its whole prompt, and
 that its conversation never parks while the chat's does. It is dry-run by default; `--run` starts both engines
