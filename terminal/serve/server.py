@@ -5,9 +5,10 @@
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
-`/NC/v1/chat/completions` and `/NC/v1/messages` answer the same two on a second address, and send the engine `NCGEN`
-instead of `GEN`: that request reads its whole prompt again and leaves its conversation out of the cache, so a side
-question between the turns of a chat costs only its own prompt read (docs/BATCHING.md).
+`/NC/v1/chat/completions` and `/NC/v1/messages` answer the same two on a second address, send the engine `NCGEN`
+instead of `GEN` (that request reads its whole prompt again and leaves its conversation out of the cache, so a side
+question between the turns of a chat costs only its own prompt read - docs/BATCHING.md), and answer with the thinking
+off whatever the client asked for (`nc_without_thinking`): an /NC query returns the answer, not a hidden thinking.
 Image generation (optional, when the config has an "images" section): POST /v1/images/generations (OpenAI's shape,
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
@@ -7400,6 +7401,41 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+#: The routes that answer with the model's own text: an /NC request to one of them is answered without the thinking
+#: (see `nc_without_thinking`).  /completion (hy4-flash's raw prompt) has no template and so no thinking to turn off.
+NC_NO_THINKING_ROUTES = ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses")
+
+
+def nc_without_thinking(req: dict) -> None:
+    """An /NC request is answered with the thinking off, whatever level the client asked for.
+
+    The level is written as "none" in every shape a client names one in - OpenAI's "reasoning_effort", the Responses
+    API's "reasoning": {"effort": ...}, the vLLM / llama.cpp convention's "chat_template_kwargs", Anthropic's
+    "thinking" (and the level in its "output_config") - so every reader below maps the request onto its family's own
+    "off" kwargs (serve.frontend.effort_kwargs writes them): the answer a client that asked for "none" itself gets.
+    Covered are the messages a client sends the level in; a budget it sends is left in place, since a reply that does
+    not think has no thinking to spend it on (Service.run reads one only while the parser is in its reasoning state).
+
+    The request dict is changed in place: the handler applies this once, where the /NC prefix was read, so the level
+    every later step sees - the log line, the shared Chat settings' default, the prompt, the parser's state - is the
+    one the answer is given with."""
+    req["reasoning_effort"] = "none"
+    reasoning = req.get("reasoning")
+    if isinstance(reasoning, dict):
+        req["reasoning"] = {**reasoning, "effort": "none"}
+    template_kwargs = req.get("chat_template_kwargs")
+    if isinstance(template_kwargs, dict):
+        # a client's own enable_thinking / reasoning_effort / thinking_mode would be read after the level above on
+        # some families (Hy4-Flash and Inkling spell the level, not enable_thinking), so they are dropped: a client
+        # cannot turn the thinking back on here.
+        req["chat_template_kwargs"] = {k: v for k, v in template_kwargs.items()
+                                       if k not in ("enable_thinking", "reasoning_effort", "thinking_mode")}
+    req["thinking"] = {"type": "disabled"}
+    output_config = req.get("output_config")
+    if isinstance(output_config, dict) and "effort" in output_config:
+        req["output_config"] = {k: v for k, v in output_config.items() if k != "effort"}
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
@@ -7430,7 +7466,11 @@ def make_handler(svc: Service):
             What it does change is one flag on this request (`self.nc`), which the answer path hands to the engine: a
             request that came in on /NC is sent as NCGEN / NCGENI instead of GEN / GENI, the same generation that reads
             its whole prompt again and leaves the engine's conversation cache alone, so the next GEN resumes the
-            conversation it interrupted (src/program/generate.cpp)."""
+            conversation it interrupted (src/program/generate.cpp).
+
+            The same flag is what turns the thinking off on this address: a request that answers with the model's text
+            is answered without it (`nc_without_thinking`, applied where its body is read), so a side question between
+            the turns of a chat costs one prompt read and its answer, never a hidden thinking as well."""
             if self.path == "/NC":
                 self.path = "/"                        # the address itself, typed into a browser: the same page
             elif self.path.startswith("/NC/"):
@@ -8217,6 +8257,8 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if self.nc and path in NC_NO_THINKING_ROUTES:
+                    nc_without_thinking(req)                  # /NC: the thinking is off, whatever was asked for
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))

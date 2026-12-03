@@ -4,10 +4,12 @@
 the page, /v1/models, /health, /v1/chat/completions, /v1/messages, the /v1/v1 alias, and the same 404 for a route that
 does not exist. The prefix is taken off before any route looks at the path, so nothing below it has to know about it.
 
-What differs is the one word the answer path sends to the engine: a request that came in on /NC is sent as NCGEN
-instead of GEN (NCGENI instead of GENI), the request that reads its whole prompt again and leaves the engine's
-conversation cache alone, so the GEN after it resumes the conversation it interrupted. The tests check both halves:
-that the two addresses answer the same, and that only /NC marks the request.
+What differs is two things, both keyed on the /NC prefix: the word the answer path sends to the engine (a request that
+came in on /NC is sent as NCGEN instead of GEN, NCGENI instead of GENI - it reads its whole prompt again and leaves the
+engine's conversation cache alone, so the GEN after it resumes the conversation it interrupted), and the thinking (off,
+whatever level the client asked for, on every route that answers with the model's own text). The tests check that the
+two addresses answer the same routes, that only /NC marks the request, and that an /NC answer is the one the plain
+address gives a client that asks for the thinking off - never a hidden thinking of its own.
 
     python -m unittest serve.test_nc_endpoint -v
 """
@@ -78,6 +80,11 @@ class NcEndpoint(unittest.TestCase):
     def body(self, **extra):
         return {"model": "strata", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 32} | extra
 
+    def prompt_after(self, path, body):
+        """The prompt ids the engine was handed for this request."""
+        self.assertEqual(self.call("POST", path, body)[0], 200, path)
+        return list(self.engine.last_prompt)
+
     # ------------------------------------------------------------------ the same routes, both addresses
     def test_the_page_answers_on_both(self):
         plain = self.call("GET", "/")
@@ -90,19 +97,34 @@ class NcEndpoint(unittest.TestCase):
         for path in ("/v1/models", "/health", "/status", "/v1/status"):
             self.assertEqual(self.call("GET", "/NC" + path), self.call("GET", path), path)
 
-    def test_a_chat_completion_answers_the_same(self):
-        plain = self.call("POST", "/v1/chat/completions", self.body())
-        nc = self.call("POST", "/NC/v1/chat/completions", self.body())
-        self.assertEqual(plain[0], 200)
+    # ------------------------------------------------------------------ /NC answers without the thinking
+    def test_a_chat_completion_is_answered_without_thinking(self):
+        """/NC is the plain address's answer to a request that asks for "none" - not the answer to thinking "high"."""
+        off = self.call("POST", "/v1/chat/completions", self.body(reasoning_effort="none"))
+        nc = self.call("POST", "/NC/v1/chat/completions", self.body(reasoning_effort="high"))
+        self.assertEqual(off[0], 200)
         self.assertEqual(nc[0], 200)
-        self.assertEqual(nc[1]["choices"][0]["message"]["content"],
-                         plain[1]["choices"][0]["message"]["content"])
+        self.assertEqual(nc[1]["choices"][0]["message"], off[1]["choices"][0]["message"])
+        self.assertNotIn("reasoning_content", nc[1]["choices"][0]["message"])
 
-    def test_a_streamed_answer_arrives_the_same(self):
-        def stream(path):
+    def test_the_plain_address_still_thinks(self):
+        plain = self.call("POST", "/v1/chat/completions", self.body(reasoning_effort="high"))
+        self.assertTrue(plain[1]["choices"][0]["message"].get("reasoning_content"),
+                        "the mock's thinking did not come back on the plain address")
+
+    def test_the_nc_prompt_is_the_thinking_off_prompt(self):
+        """A level the client names cannot turn it back on: the prompt /NC reads is the template's own "off" render."""
+        prompts = {"plain": self.prompt_after("/v1/chat/completions", self.body()),
+                   "off": self.prompt_after("/v1/chat/completions", self.body(reasoning_effort="none")),
+                   "nc": self.prompt_after("/NC/v1/chat/completions", self.body(reasoning_effort="high"))}
+        self.assertNotEqual(prompts["plain"], prompts["off"], "the thinking changes the prompt")
+        self.assertEqual(prompts["nc"], prompts["off"])
+
+    def test_a_streamed_answer_arrives_without_thinking(self):
+        def stream(path, **extra):
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
             try:
-                c.request("POST", path, body=json.dumps(self.body(stream=True)).encode(),
+                c.request("POST", path, body=json.dumps(self.body(stream=True, **extra)).encode(),
                           headers={"Content-Type": "application/json"})
                 r = c.getresponse()
                 chunks = [line for line in r.read().decode().splitlines() if line.startswith("data:")]
@@ -112,24 +134,58 @@ class NcEndpoint(unittest.TestCase):
 
         text = lambda chunks: "".join(json.loads(c[5:])["choices"][0]["delta"].get("content", "")
                                       for c in chunks if '"delta"' in c)
-        plain = stream("/v1/chat/completions")
-        nc = stream("/NC/v1/chat/completions")
-        self.assertEqual(plain[0], nc[0])
+        off = stream("/v1/chat/completions", reasoning_effort="none")
+        nc = stream("/NC/v1/chat/completions", reasoning_effort="high")
+        self.assertEqual(off[0], nc[0])
         self.assertTrue(nc[1], "no deltas came back on /NC")
-        self.assertEqual(text(nc[1]), text(plain[1]))
+        self.assertEqual(text(nc[1]), text(off[1]))
+        self.assertFalse([c for c in nc[1] if '"reasoning_content"' in c], "the /NC stream reasoned")
 
-    def test_the_anthropic_route_answers_the_same(self):
-        body = {"model": "strata", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]}
-        plain = self.call("POST", "/v1/messages", body)
-        nc = self.call("POST", "/NC/v1/messages", body)
-        self.assertEqual(plain[0], nc[0])
+    def test_a_client_cannot_turn_the_thinking_back_on(self):
+        """The level is "none" in every shape a client names one, the vLLM convention's chat_template_kwargs too."""
+        off = self.call("POST", "/v1/chat/completions", self.body(reasoning_effort="none"))
+        nc = self.call("POST", "/NC/v1/chat/completions",
+                       self.body(reasoning_effort="high",
+                                 chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"}))
+        self.assertEqual(nc[1]["choices"][0]["message"], off[1]["choices"][0]["message"])
+
+    def test_the_anthropic_route_answers_without_thinking(self):
+        body = {"model": "strata", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+        off = self.call("POST", "/v1/messages", body | {"thinking": {"type": "disabled"}})
+        nc = self.call("POST", "/NC/v1/messages", body | {"thinking": {"type": "enabled", "budget_tokens": 2048},
+                                                          "output_config": {"effort": "high"}})
+        self.assertEqual(off[0], 200)
+        self.assertEqual(nc[0], 200)
+        kinds = lambda r: [b["type"] for b in r["content"]]
+        self.assertNotIn("thinking", kinds(nc[1]), "an /NC answer carried a thinking block")
+        self.assertEqual(kinds(nc[1]), kinds(off[1]))
         answer = lambda r: "".join(b["text"] for b in r["content"] if b["type"] == "text")
-        self.assertEqual(answer(nc[1]), answer(plain[1]))
+        self.assertEqual(answer(nc[1]), answer(off[1]))
+
+    def test_the_anthropic_token_count_is_the_thinking_off_count(self):
+        """Claude Code asks for its context figures: on /NC the count is of the prompt that address reads."""
+        body = {"model": "strata", "messages": [{"role": "user", "content": "hi"}]}
+        off = self.call("POST", "/v1/messages/count_tokens", body | {"thinking": {"type": "disabled"}})
+        nc = self.call("POST", "/NC/v1/messages/count_tokens", body)
+        self.assertEqual(nc[0], 200)
+        self.assertEqual(nc[1]["input_tokens"], off[1]["input_tokens"])
+
+    def test_the_responses_route_answers_without_thinking(self):
+        body = {"model": "strata", "input": "hi", "max_output_tokens": 32}
+        off = self.call("POST", "/v1/responses", body | {"reasoning": {"effort": "none"}})
+        nc = self.call("POST", "/NC/v1/responses", body | {"reasoning": {"effort": "high"}})
+        self.assertEqual(off[0], 200)
+        self.assertEqual(nc[0], 200)
+        kinds = lambda r: [item["type"] for item in r["output"]]
+        self.assertNotIn("reasoning", kinds(nc[1]), "an /NC response carried a reasoning item")
+        self.assertEqual(kinds(nc[1]), kinds(off[1]))
 
     def test_the_v1_alias_still_works_under_the_prefix(self):
         body = {"model": "strata", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]}
         self.assertEqual(self.call("POST", "/v1/v1/messages", body)[0], 200)
-        self.assertEqual(self.call("POST", "/NC/v1/v1/messages", body)[0], 200)
+        alias = self.call("POST", "/NC/v1/v1/messages", body)
+        self.assertEqual(alias[0], 200)
+        self.assertNotIn("thinking", [b["type"] for b in alias[1]["content"]], "the alias reasoned on /NC")
 
     def test_an_unknown_route_404s_the_same_way(self):
         self.assertEqual(self.call("GET", "/NC/not-a-route"), self.call("GET", "/not-a-route"))
