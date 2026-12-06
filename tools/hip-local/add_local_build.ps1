@@ -19,7 +19,7 @@ What it does
 Nothing is stopped and nothing is switched here unless -Use is given. While an engine is serving, add-build
 finishes the copy and then answers "busy" (exit 7) because it also wants to switch - that is expected: the
 package IS installed. Activate it with pgo_agent_session.ps1 -Phase activate (stop -> use -> start -> verify,
-with rollback), or by hand: stop serving, `strata components use <folder>`, start serving again.
+with rollback), or by hand: stop serving, `strata components use <folder> --family qwen`, start serving again.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$BuildDir,
@@ -155,22 +155,22 @@ if ($entry.active) {
 } else {
     Write-Output "  in use      : no"
     if ($Use) {
-        $u = (& strata components use $pkg --output json 2>&1) -join "`n"
+        $u = (& strata components use $pkg --family qwen --output json 2>&1) -join "`n"
         Write-Output "  use exit    : $LASTEXITCODE -> $($u.Trim())"
         if ($LASTEXITCODE -eq 7) {
             Write-Output "  busy: an engine is serving, so the switch was refused. Use pgo_agent_session.ps1 -Phase activate,"
             Write-Output "  or do it by hand (stop -> use -> start): see tools\hip-local\switch-local-engine.ps1 for the sequence."
         }
     } else {
-        Write-Output "  activate it : strata components use $pkg   (only while nothing is serving)"
+        Write-Output "  activate it : strata components use $pkg --family qwen   (only while nothing is serving)"
         Write-Output "                or: .\pgo_agent_session.ps1 -Phase activate -Pkg $pkg"
     }
 }
-Write-Output "  back out    : strata components use 0.1.70-windows-x86_64-hip-rdna3   (switch away first)"
-Write-Output "                then: strata components remove $pkg"
+Write-Output "  back out    : strata components use 0.1.70-windows-x86_64-hip-rdna3 --family qwen   (switch away first)"
+Write-Output "                then: strata components remove $pkg --family qwen"
 if ($code -eq 7) { Write-Output "note: add-build's own switch was refused because an engine is serving (exit 7). Expected: the package is installed, you switch when you are ready." }
 if (Test-Path (Join-Path $env:LOCALAPPDATA "Strata\components\engine\$version-windows-x86_64-hip-local\strata.exe")) {
     $other = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Strata\components\engine') -Directory -Filter '*-local' | Where-Object { $_.Name -ne $pkg })
-    if ($other) { Write-Output "other local packages: $(($other | ForEach-Object { $_.Name }) -join ', ') - `strata components remove <folder>` deletes one after switching away from it." }
+    if ($other) { Write-Output "other local packages: $(($other | ForEach-Object { $_.Name }) -join ', ') - `strata components remove <folder> --family qwen` deletes one after switching away from it." }
 }
 exit 0

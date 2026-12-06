@@ -90,8 +90,8 @@ function StopServe([string]$why) {
 function UseEngine([string]$folder) {
     $cmd = StrataCmd
     if (-not $cmd) { Say "use $folder refused: no strata command"; return $false }
-    $out = & $cmd components use $folder --output json 2>&1 | Out-String
-    Say "components use $folder => $($out.Trim())"
+    $out = & $cmd components use $folder --family qwen --output json 2>&1 | Out-String
+    Say "components use $folder --family qwen => $($out.Trim())"
     try { [bool]($out | ConvertFrom-Json).ok } catch { $false }
 }
 
@@ -175,7 +175,7 @@ if ($ok) {
 Say "the local engine did not come up: rolling back to $OfficialPkg"
 StopServe 'rolling back' | Out-Null
 if (-not (UseEngine $OfficialPkg)) {
-    Say "ROLLBACK ALSO FAILED: nothing is serving and the pin may be wrong. Fix by hand: `strata components use $OfficialPkg` then the launcher shortcut (Start-LocalServe from paths.ps1)"
+    Say "ROLLBACK ALSO FAILED: nothing is serving and the pin may be wrong. Fix by hand: `strata components use $OfficialPkg --family qwen` then the launcher shortcut (Start-LocalServe from paths.ps1)"
     return
 }
 $back = StartServe

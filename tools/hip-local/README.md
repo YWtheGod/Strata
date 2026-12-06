@@ -150,6 +150,13 @@ While serving is up, `add-build` cannot switch the engine (`use_engine` raises B
 `use newest`. Editing a package folder by hand desyncs its manifest, and resolution then falls back to
 an older engine silently — that is what `sync_local_engine_manifest.ps1` is for.
 
+**Every `components use` here passes `--family qwen`, and so must yours.** A local Strata engine and a local
+q4_lite shape engine of the same version are both built to `<version>-windows-x86_64-hip-local` — the same folder
+name, in two different roots. `components use <that name>` then matches two installed engines and stops with exit 2
+("use the folder name", which cannot help: the name is identical). The version is not unique, the family is:
+`--family qwen` for the Strata engine, `--family shape:q4_lite` for the shape engine. Measured on 2026-12-06, the
+first run of `build_activate.ps1 -From activate` after both builds had landed.
+
 ## The q4_lite shape engine (Qwen4-35B-A3B)
 
 A Qwen4 model of the `q4_lite` shape is **not** served by the Strata engine: it has an engine component of its own,

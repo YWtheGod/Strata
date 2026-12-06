@@ -224,11 +224,11 @@ switch ($Phase) {
     Say "grace 120s: finish what you are reading, the service stops after that."
     Start-Sleep -Seconds 120
     if (-not (StopServe 'switching to the instrumented engine')) { Say "FAILED to stop serving: nothing was switched."; exit 1 }
-    $u = (& strata components use $Pkg --output json 2>&1 | Out-String).Trim()
-    Say "components use $Pkg => $u"
+    $u = (& strata components use $Pkg --family qwen --output json 2>&1 | Out-String).Trim()
+    Say "components use $Pkg --family qwen => $u"
     if ($LASTEXITCODE -ne 0) {
         Say "the switch failed: starting serving again on what was in use."
-        & strata components use newest --output json 2>&1 | Out-Null
+        & strata components use newest --family qwen --output json 2>&1 | Out-Null
         $s = StartServe; WaitReady 2700 $s | Out-Null
         exit 1
     }

@@ -208,7 +208,7 @@ if ($DryRun) {
     }
     if ($From -ne 'shape') {
         Say ("  {0}. strata launch --stop        ({1})" -f (++$n), $stopWhen)
-        Say ("  {0}. strata components use {1}     <- activates the Strata engine" -f (++$n), $Pkg)
+        Say ("  {0}. strata components use {1} --family qwen     <- activates the Strata engine" -f (++$n), $Pkg)
     } else {
         Say ("  (skipped: -From shape rebuilds only the shape engine, so the Strata engine's pin stays '{0}')" -f $(if ($PrevEngine) { $PrevEngine } else { '(none)' }))
     }
@@ -221,7 +221,7 @@ if ($DryRun) {
     if (-not $NoServe) { Say ("  {0}. strata launch --preset $ServePreset --yes --no-tui --restart" -f (++$n)) }
     else { Say ("  {0}. skipped: -NoServe - serving stays stopped, you start it with the preset" -f (++$n)) }
     Say "would put back, if you change your mind:"
-    Say ("  engine: strata components use {0}" -f $(if ($PrevEngine) { $PrevEngine } else { '<the official package>   (nothing is pinned now)' }))
+    Say ("  engine: {0}" -f $(if ($PrevEngine) { "strata components use $PrevEngine --family qwen" } else { "nothing is pinned now - strata components use newest --family qwen (follows updates again)" }))
     if ($ShapeName) { Say ("  shape : pwsh -File add_local_shape_build.ps1 -Shape {0} -Unpin" -f $ShapeName) }
     Say "log            : $Log"
     exit 0
@@ -274,10 +274,13 @@ if ($From -eq 'shape') {
     }
     if ($PrevEngine -eq $Pkg) { Say "Strata engine  : '$Pkg' is already the pinned engine" }
     else {
-        Say "activating     : strata components use $Pkg"
-        $u = (& strata components use $Pkg --output json 2>&1) -join "`n"
+        # --family qwen: the q4_lite shape engine of the same version has the SAME folder name in its own root, and
+        # `components use <folder>` refuses a name two installed engines share (exit 2) - the version is not unique,
+        # the family is.
+        Say "activating     : strata components use $Pkg --family qwen"
+        $u = (& strata components use $Pkg --family qwen --output json 2>&1) -join "`n"
         Say "  exit $LASTEXITCODE -> $($u.Trim())"
-        if ($LASTEXITCODE -ne 0) { Fail "strata components use $Pkg failed (exit $LASTEXITCODE) - the package is installed and still switchable by hand" }
+        if ($LASTEXITCODE -ne 0) { Fail "strata components use $Pkg --family qwen failed (exit $LASTEXITCODE) - the package is installed and still switchable by hand" }
         $now = ActiveEngine
         if ($now -ne $Pkg) { Fail "asked for '$Pkg' but the pinned engine is '$now' - check 'strata components engines'" }
         Say "Strata engine  : $now  (active)"
@@ -320,7 +323,7 @@ Say "================ done"
 Say "Strata engine  : $(if ($From -eq 'shape') { "(unchanged) $(if ($PrevEngine) { $PrevEngine } else { '(none)' })" } else { "$Pkg  (active)" })"
 if ($ShapeDir) { Say ("q4_lite engine : {0}" -f $(if (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe")) { "$(ShapePin)  (active)" } else { '(nothing installed by this run)' })) }
 Say "measure it     : pwsh -File $(Join-Path $PSScriptRoot 'bench_ab.ps1')     (same-day, same build)"
-Say "put back       : strata components use $(if ($PrevEngine) { $PrevEngine } else { '<official package>' })"
+Say "put back       : strata components use $(if ($PrevEngine) { $PrevEngine } else { 'newest' }) --family qwen"
 if ($ShapeDir) { Say "                 pwsh -File $(Join-Path $PSScriptRoot 'add_local_shape_build.ps1') -Shape $ShapeName -Unpin" }
 Say "log            : $Log"
 exit 0

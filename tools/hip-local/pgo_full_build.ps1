@@ -193,7 +193,7 @@ if ($DryRun) {
         Say "shape engine   : none (-Shape q4_lite adds the Qwen4-35B-A3B engine: build_hip_q4lite.ps1 + its own PGO, pgo_q4lite.ps1)"
     }
     Say "collect would send: $($LoadText) at max-new $MaxNew, engine args from $Config"
-    Say "then: switch to the new arm with   strata components use $Pkg"
+    Say "then: switch to the new arm with   strata components use $Pkg --family qwen"
     exit 0
 }
 
@@ -226,7 +226,7 @@ if (Want 'package1') {
     if ($now -ne $PrevPin) {
         Say "add-build moved the pin to '$now'; putting it back to '$(if($PrevPin){$PrevPin}else{'newest'})' - the instrumented engine must not become the engine you serve with by accident"
         $back = if ($PrevPin) { $PrevPin } else { 'newest' }
-        & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+        & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
         Say "pin is now       : $(if ($a = ActiveEngine) { $a } else { '(none)' })"
     }
 }
@@ -292,14 +292,14 @@ if (Want 'install') {
         $now = ActiveEngine
         if ($now -eq $Pkg) {
             $back = if ($PrevPin -and $PrevPin -ne $Pkg) { $PrevPin } else { '0.1.70-windows-x86_64-hip-rdna3' }
-            Say "switching away from $Pkg before deleting it: strata components use $back"
-            & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+            Say "switching away from $Pkg before deleting it: strata components use $back --family qwen"
+            & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
         }
         if ($KeepStage1Package) {
             Say "keeping the stage-1 package $Pkg; the stage-2 build is therefore NOT installed (two packages cannot share a version). Remove it by hand, then -From install."
         } else {
-            Say "removing the stage-1 package of this version so the slot is free: strata components remove $Pkg"
-            & strata components remove $Pkg --output json 2>&1 | ForEach-Object { "    $_" }
+            Say "removing the stage-1 package of this version so the slot is free: strata components remove $Pkg --family qwen"
+            & strata components remove $Pkg --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
             if (Test-Path (Join-Path $EngDir $Pkg)) { Fail "$Pkg is still on disk after remove (in use, or a file is locked) - stop anything using it and re-run -From install" }
         }
     }
@@ -313,7 +313,7 @@ if (Want 'install') {
         if ($now -ne $PrevPin) {
             $back = if ($PrevPin) { $PrevPin } else { 'newest' }
             Say "add-build moved the pin to '$now'; restoring '$back'"
-            & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
+            & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
         }
     }
 }
@@ -341,7 +341,7 @@ if ($Shape) {
 if ($RestartServe) {
     # The launcher, not a hand-built server.py command line: the preset carries the host, the port,
     # the access rules and the tuning this machine was set up with, and it starts the engine that is
-    # pinned. To serve the new arm, activate it first (strata components use $Pkg) and then restart.
+    # pinned. To serve the new arm, activate it first (strata components use $Pkg --family qwen) and then restart.
     Say "restarting serving on preset $Preset with the engine currently in use"
     & strata launch --preset $Preset --yes --no-tui --output json 2>&1 | ForEach-Object { "    $_" }
     Say "  the model load takes ~17 min: watch it with  strata launch --status"
@@ -352,7 +352,7 @@ Say "stage-1 (instrumented): $Root/build-hip-pgo1/strata.exe"
 Say "profile               : $ProfData"
 Say "stage-2 (optimized)   : $Root/build-hip-pgo2/strata.exe"
 Say "engine library slot   : $EngDir\$Pkg"
-Say "activate it           : strata components use $Pkg    (only while nothing is serving)"
+Say "activate it           : strata components use $Pkg --family qwen    (only while nothing is serving)"
 Say "                        or $PSScriptRoot/switch-local-engine.ps1 with `$LocalPkg = '$Pkg'"
 Say "measure it            : python $Root/pgo_agent_probe.py --exe <that exe> --expect-no-profiles --profile-dir $Root/pgo-profiles/measure-pgo2"
 Say "                        (same prompts, no instrumentation, prints tokens and tok/s per request)"
