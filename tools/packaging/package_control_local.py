@@ -291,12 +291,26 @@ def startup_ms(folder: Path, runs: int = 5) -> float:
 
 
 def newest_official(base: Path, version: str) -> Path:
-    """The newest Control component that is not a local build (its version has at most three parts)."""
-    folders = [d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"[0-9]+(\.[0-9]+){1,2}", d.name)
-               and d.name != version and (d / "BUNDLE.json").is_file()]
+    """The newest Control component that is not a local build.
+
+    The version number cannot say which is which: an official Control carries four parts as of 0.1.75.0, and a local
+    build adds a fourth of its own (0.1.75.37) - so "at most three parts" (the old rule) left this machine with no base
+    at all once 0.1.75.0 arrived. The marker is BUNDLE.json: this script records a `local` block, an official
+    component has none."""
+    folders = []
+    for d in base.iterdir():
+        if not d.is_dir() or d.name == version or not re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", d.name):
+            continue
+        try:
+            record = json.loads((d / "BUNDLE.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if record.get("local"):
+            continue                                     # a local build: never its own base, or a base for the next one
+        folders.append(d)
     if not folders:
         raise SystemExit(f"no official Control component under {base}")
-    return max(folders, key=lambda d: tuple(int(p) for p in d.name.split(".")))
+    return max(folders, key=lambda d: tuple(int(p) for p in d.name.split(".")) + (0,) * (4 - len(d.name.split("."))))
 
 
 def main() -> int:
