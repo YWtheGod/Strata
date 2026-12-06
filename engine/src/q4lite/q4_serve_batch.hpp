@@ -31,6 +31,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     proto("READY %d stop", max_ctx);
 
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
+    bool nc_live = false;    // the single request's resident state was written by an NCGEN (q4_serve.hpp's loop head: the no-cache flag)
     enum class St { Idle, Prefill, Decode };
     struct Sl {
         St st = St::Idle;
@@ -86,6 +87,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         int start = 0;
         if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
+        if (q.nocache || nc_live) start = 0;   // NCGEN and the GEN after it: the slot's resident state is not this prompt's past
         if (start == 0) { E.reset(); s.fed = 0; }
         if (spec) spec->resume_at(start);
         s.tok.assign(q.ids.begin(), q.ids.end());
@@ -158,6 +160,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
         if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.reset(); if (spec) spec->reset(); }
+        // NCGEN: what this request leaves in slot 0 is not what the next request continues from (q4_serve.hpp's loop head).
+        nc_live = q.nocache && std::string(finish) != "nonfinite";
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);

@@ -333,7 +333,11 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     cudaMemGetInfo(&freeb, &totalb);
     uint64_t avail = freeb > opt.floor_bytes ? freeb - opt.floor_bytes : 0;
     if (opt.vram_cap_bytes) avail = std::min<uint64_t>(avail, opt.vram_cap_bytes);
-    const int64_t want = std::min<int64_t>(total_chunks_, static_cast<int64_t>(avail / gran_));
+    // A ternary, not std::min<int64_t>: clang's HIP <algorithm> wrapper and MSVC 14.4x's <utility> both define
+    // std::min<T>, and naming the template argument (std::min<long long>) makes the host pass emit both definitions
+    // - "definition with same mangled name ... as another definition" - when this file is compiled as HIP on Windows.
+    const int64_t cap_chunks = static_cast<int64_t>(avail / gran_);
+    const int64_t want = total_chunks_ < cap_chunks ? total_chunks_ : cap_chunks;
     if (want > 0) I.range.map_range(0, want, [] { return 0ull; });
     mapped_ = 0;
     while (mapped_ < total_chunks_ && I.range.mapped(mapped_)) ++mapped_;

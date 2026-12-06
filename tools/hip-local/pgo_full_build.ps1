@@ -7,6 +7,8 @@ pgo_full_build.ps1 -- one pass of the profile-guided engine build, end to end, o
   .\pgo_full_build.ps1 -Lto                   # stage 2 with ThinLTO on top of the profile (unmeasured)
   .\pgo_full_build.ps1 -DryRun                # preflight and the plan only: writes nothing, builds nothing,
                                               # stops nothing - run this first to check the version and paths
+  .\pgo_full_build.ps1 -Shape q4_lite         # also build the Qwen4-35B-A3B engine (its own program and its own
+                                              # PGO pass: pgo_q4lite.ps1, run after the stages above)
 
 What it does, in order:
   version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber
@@ -31,13 +33,20 @@ param(
     [string]$Config = '',
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
     [int]$MaxNew = 512,
-    [ValidateSet('all','version','stage1','package1','collect','merge','stage2','install')]
+    [ValidateSet('all','version','stage1','package1','collect','merge','stage2','install','shape')]
     [string]$From = 'all',
     [switch]$Lto,
     [switch]$IgnoreSourceDrift,      # build stage 2 even if engine sources are newer than the profile
     [switch]$DryRun,                 # preflight + the plan, touch nothing (no version write, no build, no serving change)
     [switch]$RestartServe,
-    [switch]$KeepStage1Package      # keep the instrumented package installed instead of replacing it
+    [switch]$KeepStage1Package,     # keep the instrumented package installed instead of replacing it
+    # The q4_lite shape engine (Qwen4-35B-A3B) is a different program (engine/src/q4lite) with a different profile, so
+    # it cannot share these stages: -Shape q4_lite runs its whole pass (build, package, collect, merge, stage 2,
+    # install - pgo_q4lite.ps1) after the Strata engine's. -ShapeFrom / -ShapeConfig are handed to that script.
+    [ValidateSet('', 'q4_lite')][string]$Shape = '',
+    [string]$ShapeFrom = '',
+    [string]$ShapeConfig = '',        # strata.exe:        the launch profile that starts the entrypoint (qw4u here)
+    [string]$ShapeSoloConfig = ''     # strata-q4-lite.exe: the launch profile that names the program (qw4b here)
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
 if (-not $Config) { $Config = $RunCfg }
@@ -55,7 +64,7 @@ $Log   = Join-Path $Root "pgo-full-$Stamp.log"
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
 function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
 
-$stages = 'version','stage1','package1','collect','merge','stage2','install'
+$stages = 'version','stage1','package1','collect','merge','stage2','install','shape'
 $startIdx = if ($From -eq 'all') { 0 } else { [Array]::IndexOf($stages, $From) }
 function Want([string]$s) { return ([Array]::IndexOf($stages, $s) -ge $startIdx) }
 
@@ -158,6 +167,11 @@ if ($DryRun) {
     Say ("currently serving          : $(ServingCount) engine process(es)")
     Say "would run, in order:"
     foreach ($s in $stages) { if (Want $s) { Say "  $s" } else { Say "  $s  (skipped, -From $From)" } }
+    if ($Shape) {
+        Say "then the $Shape shape engine's own pass (its own program and profile): pwsh -File $PSScriptRoot/pgo_q4lite.ps1 -BuildNumber $BuildNumber$(if ($ShapeFrom) { " -From $ShapeFrom" })$(if ($ShapeConfig) { " -Config $ShapeConfig" })"
+    } else {
+        Say "shape engine   : none (-Shape q4_lite adds the Qwen4-35B-A3B engine: build_hip_q4lite.ps1 + its own PGO, pgo_q4lite.ps1)"
+    }
     Say "collect would send: $($Prompts -join ' | ') at max-new $MaxNew, engine args from $Config"
     Say "then: switch to the new arm with   strata components use $Pkg"
     exit 0
@@ -282,6 +296,26 @@ if (Want 'install') {
             & strata components use $back --output json 2>&1 | ForEach-Object { "    $_" }
         }
     }
+}
+
+# ---------- 7. the q4_lite shape engine: its own program, its own profile, its own pass ----------
+# Not a stage of this one: engine/src/q4lite is a separate executable and the Flash-Next profile says nothing about
+# its code, so pgo_q4lite.ps1 runs the same two-stage cycle on it with its own collection (a Qwen4 model, that model's
+# own launch profile).  Nothing above is undone by it: the shape engine lives in its own component folder
+# (components\shapes\q4_lite\engine), beside the Strata engine's and never inside it.
+if ($Shape) {
+    if ($From -in @('all', 'shape')) {
+        $argv = @('-BuildNumber', "$BuildNumber")
+        if ($ShapeFrom) { $argv += @('-From', $ShapeFrom) }
+        if ($ShapeConfig) { $argv += @('-Config', $ShapeConfig) }
+        if ($ShapeSoloConfig) { $argv += @('-SoloConfig', $ShapeSoloConfig) }
+        $code = RunStep 'shape' "$PSScriptRoot/pgo_q4lite.ps1" $argv
+        if ($code -ne 0) { Fail "the $Shape shape engine's pass failed (exit $code) - the Strata engine's package above is installed and unaffected" }
+    } else {
+        Say "shape engine     : skipped (-From $From); run .\pgo_q4lite.ps1 on its own when you want it"
+    }
+} else {
+    Say "shape engine     : none (-Shape q4_lite adds the Qwen4-35B-A3B engine: pgo_q4lite.ps1)"
 }
 
 if ($RestartServe) {

@@ -8,6 +8,9 @@
 //   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N] id,id,...
 //                          (Ling's keys plus min_p / penalty_* / pen_from of the Flash-Next engine; `thinking`, pcie_frac, spec_min_p, prefill_pipe are accepted and ignored;
 //                          image=<path> is refused with ERR image: the picture reader is not built yet.)
+//                          NCGEN ...  the same line with the no-cache flag (terminal/serve/server.py's /NC address): it reads its whole prompt and
+//                          nothing it leaves is reused by the next request.  There is no conversation cache here to park into, so the next
+//                          GEN reads its whole prompt too (the Strata engine's NCGEN, minus the parked state).
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
@@ -145,6 +148,7 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    bool nocache = false;      // NCGEN: GEN carrying the /NC no-cache flag (the server's second address, terminal/serve/server.py::gen_word)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -163,7 +167,7 @@ inline std::string pct_decode(const std::string& s) {
     return o;
 }
 
-// "GEN <max_new> [k=v ...] <ids>"
+// "GEN <max_new> [k=v ...] <ids>", and "NCGEN ..." - the same line carrying the no-cache flag (see q4_serve.hpp's loop head)
 inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     std::vector<std::string> w;
     size_t i = 0;
@@ -174,10 +178,11 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (j > i) w.push_back(line.substr(i, j - i));
         i = j;
     }
-    if (w.size() < 3 || w[0] != "GEN") {
-        err = "expected: GEN <max_new> [key=value ...] <ids>";
+    if (w.size() < 3 || (w[0] != "GEN" && w[0] != "NCGEN")) {
+        err = "expected: GEN|NCGEN <max_new> [key=value ...] <ids>";
         return false;
     }
+    r.nocache = w[0] == "NCGEN";
     char* e = nullptr;
     const long mn = std::strtol(w[1].c_str(), &e, 10);
     if (*e || mn < 0) {
@@ -349,6 +354,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    bool nc_live = false;      // the resident state was written by an NCGEN request: neither a prefix to reuse nor a cache hit (see the loop head)
     std::vector<float> lg;
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
@@ -396,6 +402,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        // ---- NCGEN: a request that does not lean on what the session holds (terminal/serve/server.py's /NC address).  There is
+        // no conversation cache to park into here (one resident state, prefix reuse only), so the no-cache request reads its
+        // whole prompt and the request after it reads its own whole prompt again - the same two rules the Strata engine's
+        // NCGEN applies around its park (src/program/generate.cpp), without a state to restore.
+        if (q.nocache)
+            std::fprintf(stderr, "q4-lite serve: NCGEN: this request reads its whole prompt (the session holds %s)\n",
+                         nc_live ? "a no-cache one too" : "a reused one");
+        else if (nc_live)
+            std::fprintf(stderr, "q4-lite serve: GEN after NCGEN: the session it found was written by a no-cache request\n");
         // ---- prefix reuse
         int common = 0;
         {
@@ -405,6 +420,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
+        if (q.nocache || nc_live) start = 0;   // NCGEN and the GEN after it: the resident state is not this prompt's past
         if (start == 0) {
             E.reset();
             fed = 0;
@@ -517,6 +533,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
+        // NCGEN: the conversation this request leaves in the session is one the next request must neither continue from nor
+        // reuse, so it is flagged here and the next request reads its own prompt from the start.  A request that left nothing
+        // live (non-finite logits: the state was dropped just above) is not a no-cache conversation.
+        nc_live = q.nocache && std::string(finish) != "nonfinite";
         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);
         (void)t_req;
     }

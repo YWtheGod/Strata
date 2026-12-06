@@ -101,6 +101,81 @@ While serving is up, `add-build` cannot switch the engine (`use_engine` raises B
 `use newest`. Editing a package folder by hand desyncs its manifest, and resolution then falls back to
 an older engine silently — that is what `sync_local_engine_manifest.ps1` is for.
 
+## The q4_lite shape engine (Qwen4-35B-A3B)
+
+A Qwen4 model of the `q4_lite` shape is **not** served by the Strata engine: it has an engine component of its own,
+`strata-q4-lite`, installed beside it and never inside it
+(`terminal/strata_control/shape_engine.py`):
+
+```
+%LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine\<version>-<platform>-<backend>[-<variant>]\
+    strata.exe            the engine at the q4_lite geometry — the manifest's entrypoint; `--geometry` must answer q4_lite
+    strata-q4-lite.exe    the standalone program (engine/src/q4lite) — what the run config names
+    rocm\  rocblas\library\  hipblaslt\library\  tuning\  licenses\     the GEMM data and runtime (not in add-build)
+    engine-component.json  id strata-q4-lite, "shape": "q4_lite", the file hashes
+```
+
+That pair is what the official `0.1.74-windows-x86_64-hip-rdna3` package is (measured here: `BUILD.json` source
+`release 0.2.26 766fd0920035`, rocm 10.2.0, hipblaslt 100500, archs gfx1100/1101/1102/1151, 1057 files / 615 MB;
+`strata --geometry` = q4_lite, `strata-q4-lite --version` = `strata-q4-lite 0.1.74`; the picture readers are
+`strata-vision.exe` + `strata-vision-hip.exe`, and the manifest is signed). There is **no pin** for a shape engine:
+the newest installed package is what a start resolves, so nothing has to be switched — only restarted.
+
+| script | what it does |
+| --- | --- |
+| `build_hip_q4lite.ps1` | both programs, HIP/gfx1101, `-Stage 0` (plain) / `1` (`-fprofile-generate`) / `2` (`-fprofile-use`); refuses unless `strata --geometry` says q4_lite and both report the same version |
+| `add_local_shape_build.ps1` | copies an installed **official** package of the shape as the base, replaces the two programs and `BUILD.json`, rewrites the manifest (`version`, `local: true`, no signature, the archs built) and re-hashes every file; then runs the start check (`verify(full=True)` + `geometry` + `strata-q4-lite --version`) from the Control's own python. `-Use` pins it; `-Unpin` releases the pin |
+| `pgo_q4lite.ps1` | the whole PGO cycle for the shape: version → stage 1 → package → collect → merge → stage 2 → install (with `-Use`). **Two programs, two profiles**: the collection runs twice, once per program, each on the launch profile that starts it |
+
+Using a local shape engine needs the pin, and that is not obvious: `engine_component.resolve` never picks a local
+package by itself (#5114 - "a local build is only ever the chosen engine (the pin above)"), which is why a package this
+script writes without `-Use` verifies fine and still changes nothing. The pin is the same field `strata components use`
+writes for the Strata engine, in the **shape's** state file (one level above `engine\`; written under `engine\.updates`
+it is silently ignored - measured 12-06):
+
+```
+components\shapes\q4_lite\.updates\state.json     {"engine": {"pinned": "0.1.75.37-windows-x86_64-hip-local"}}
+```
+
+With the pin, `resolve()` returns that folder; `-Unpin` deletes the field and the newest official package is used again
+(measured: `0.1.74-windows-x86_64-hip-rdna3`).
+
+Which profile runs which program matters (`"exe"` in the run config, `engine_component.expand`):
+
+| run config's `exe` | program that starts | measured here |
+| --- | --- | --- |
+| `component:strata-q4-lite` | the component's **entrypoint**, `strata.exe` — the Strata engine at the q4_lite geometry | qw4u: Qwen4-35B-A3B UD-Q8_K_XL GGUF pack, `--vision`, 128K. The serving process is `…\0.1.74-windows-x86_64-hip-rdna3\strata.exe` and its log carries `strata serve: checkpoint pool: …` |
+| `component:strata-q4-lite/strata-q4-lite` | the **standalone** program | qw4b: a `.strata` Balanced build, `--ple-gguf`, 128K, int8 K/V |
+
+So `-Config` (default: the newest profile that starts `strata.exe`) profiles the entrypoint with qw4u's model and
+arguments — the model that is actually served — and `-SoloConfig` (default: the newest that names the program) profiles
+the standalone with qw4b's. A program whose profile cannot be found is built without PGO and the script says so; the
+other one still gets its own profile.
+
+```powershell
+.\build_hip_q4lite.ps1                    # stage 0: what to package and serve
+.\pgo_q4lite.ps1 -DryRun                  # the plan: profile found, version, package name
+.\pgo_q4lite.ps1                          # instrumented -> collect -> optimized -> installed
+.\pgo_full_build.ps1 -Shape q4_lite       # the Strata engine's stages, then the shape's
+```
+
+The base is copied from the official package rather than assembled: the ROCm tree, the Tensile libraries and the
+hipBLASLt tuning tables are what a HIP engine dies without, and the top-level DLL layout of an official package is the
+one that works (see the two packaging failures above). Both programs are built from this checkout, so the shape engine
+carries the same local changes the Strata engine does — including `NCGEN`: `q4lite` has one resident state and no
+conversation cache to park into, so `NCGEN` there forces its own full prefill *and* the next request's, which is the
+same two rules the Strata engine applies around its park.
+
+Three things cost time here and are now in the scripts:
+
+- CMake writes `-D` values into a `.cmake` file verbatim: a Windows `-D...ROCM_ROOT=C:\Users\...` is a syntax error
+  there (`Invalid character escape '\U'`). Every path is passed with forward slashes.
+- clang 24 + MSVC 14.52, HIP on Windows: `std::min<int64_t>` (the template argument written out) makes the host pass
+  emit both the wrapper's and the CRT's definition — `definition with same mangled name … as another definition`.
+  `q4_elastic.cu` writes that one comparison as a ternary.
+- The collector runs `strata-q4-lite.exe` from the **package**, with the package's `rocm\bin` first on `PATH`: a build
+  folder has the exe but no Tensile data, and a HIP engine without it dies at GPU init, after the weights are in.
+
 ## Measuring an arm
 
 `run_ab.ps1` runs the arms serially (`bench_ab.ps1` is one cell), never two at a time, with `$RunArgs`
