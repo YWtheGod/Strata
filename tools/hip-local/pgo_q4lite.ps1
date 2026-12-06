@@ -34,8 +34,10 @@ What it does, in order:
   shapepkg1 add_local_shape_build.ps1: that build goes into the shape's engine folder as a -local package, so the
             samples are collected from an instance that has the ROCm runtime and the Tensile data beside it (a build
             folder has neither, and a HIP engine without them dies at GPU init)
-  collect   pgo_agent_probe.py drives each packaged program with its own launch profile, one GEN per prompt, to DONE,
-            then QUIT - the exit is what writes the .profraw
+  collect   pgo_agent_probe.py drives each packaged program with its own launch profile: ONE GEN whose prompt is the
+            whole tools/hip-local/test_novel.md (2000 new tokens - a long prefill and a long decode, like a real
+            long-document turn), read to DONE, then QUIT - the exit is what writes the .profraw.
+            -PromptFile '' uses the older four short story prompts; -MaxNew changes the 2000
   merge     pgo_merge.ps1, once per program: the .profraw files -> that program's combined.profdata
   shape2    build_hip_q4lite.ps1 -Stage 2 -ProfData <main> -SoloProfData <solo>: the optimized pair
   install   the stage-1 package of that version is removed and the stage-2 build added in its place, AS THE SHAPE'S
@@ -58,8 +60,9 @@ param(
     [int]$BuildNumber = 37,
     [string]$Config = '',        # strata.exe: the launch profile of a q4_lite model that starts the entrypoint
     [string]$SoloConfig = '',    # strata-q4-lite.exe: the launch profile that names the program
+    [string]$PromptFile = '',    # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
-    [int]$MaxNew = 512,
+    [int]$MaxNew = 2000,
     [ValidateSet('all', 'version', 'shape1', 'shapepkg1', 'collect', 'merge', 'shape2', 'install')]
     [string]$From = 'all',
     [switch]$IgnoreSourceDrift,
@@ -82,6 +85,22 @@ $Log   = Join-Path $Work "pgo-$Shape-$Stamp.log"
 
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
 function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
+
+# ---------- the collection load: ONE request with the whole test_novel.md, 2000 new tokens ----------
+# Same load as pgo_full_build.ps1: one long document covers a long prefill and a long decode. -PromptFile ''
+# goes back to the built-in -Prompts. Both programs of the shape get it, each with its own launch profile.
+$PromptGiven = $PSBoundParameters.ContainsKey('PromptFile')
+if (-not $PromptGiven) { $PromptFile = Join-Path $PSScriptRoot 'test_novel.md' }
+if ($PromptFile) {
+    if (-not (Test-Path $PromptFile)) {
+        Fail "no prompt file at '$PromptFile' - fix the path, or pass -PromptFile '' to use the built-in prompts"
+    }
+    $LoadArgs = @('--prompt-file', $PromptFile)
+    $LoadText = "{0} ({1:N0} bytes) as one prompt" -f (Split-Path $PromptFile -Leaf), (Get-Item $PromptFile).Length
+} else {
+    $LoadArgs = @('--prompts') + $Prompts
+    $LoadText = "the built-in prompts: $($Prompts -join ' | ')"
+}
 
 # ---------- which launch profile runs which program ----------
 # A run config's "exe" is either "component:<id>" - that component's ENTRYPOINT, which for strata-q4-lite is
@@ -194,7 +213,7 @@ if ($DryRun) {
     Say ("serving now     : {0} engine process(es)" -f @(Get-Process strata,strata-q4-lite -ErrorAction SilentlyContinue).Count)
     Say "would run, in order:"
     foreach ($s in $stages) { Say ("  {0}{1}" -f $s, $(if (Want $s) { '' } else { "  (skipped, -From $From)" })) }
-    Say "collect would send: $($Prompts -join ' | ') at max-new $MaxNew"
+    Say "collect would send: $LoadText at max-new $MaxNew"
     foreach ($a in $arms) { if ($a.Config) { Say ("  {0,-18} <- {1}" -f $a.Program, $a.Config) } }
     exit 0
 }
@@ -249,7 +268,7 @@ if (Want 'collect') {
         $collectLog = Join-Path $Work ("pgo-{0}-{1}-collect-{2}.log" -f $Shape, $Stamp, $a.Name)
         $probeArgs = @((Join-Path $PSScriptRoot 'pgo_agent_probe.py'), '--exe', (Join-Path $PkgDir $a.Program),
                        '--config', $a.Config, '--profile-dir', $a.Run, '--max-new', "$MaxNew",
-                       '--ready-timeout', '2700', '--request-timeout', '1800', '--prompts') + $Prompts
+                       '--ready-timeout', '2700', '--request-timeout', '1800') + $LoadArgs
         Say "--- collect $($a.Program): $Py $($probeArgs -join ' ')"
         & $Py @probeArgs 2>&1 | Tee-Object -FilePath $collectLog | ForEach-Object { Write-Host "    $_" }
         $code = $LASTEXITCODE

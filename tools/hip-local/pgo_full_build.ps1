@@ -9,6 +9,7 @@ pgo_full_build.ps1 -- one pass of the profile-guided engine build, end to end, o
                                               # stops nothing - run this first to check the version and paths
   .\pgo_full_build.ps1 -Shape q4_lite         # also build the Qwen4-35B-A3B engine (its own program and its own
                                               # PGO pass: pgo_q4lite.ps1, run after the stages above)
+  .\pgo_full_build.ps1 -PromptFile '' -MaxNew 512   # the older load: four short story prompts
 
 What it does, in order:
   version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber
@@ -16,8 +17,10 @@ What it does, in order:
   package1  add_local_build.ps1: that build goes into Strata's engine library as a -local package, so the
             sample is collected from the SAME instance folder you would activate, not from a build folder
   collect   pgo_agent_probe.py: starts the packaged engine the way serve/server.py does (args from
-            the launch profile), sends one GEN per prompt with the pack tokenizer, reads to DONE, then QUITs and
-            waits for the exit - the exit is what writes the .profraw
+            the launch profile), sends ONE GEN whose prompt is the whole tools/hip-local/test_novel.md, 2000 new
+            tokens, reads to DONE, then QUITs and waits for the exit - the exit is what writes the .profraw.
+            That is the load a real long-document turn puts on the engine: long prefill, long decode.
+            -PromptFile '' uses the older four short story prompts instead; -MaxNew changes the 2000.
   merge     pgo_merge.ps1: the .profraw files -> one combined.profdata
   stage2    build_hip_pgo2.ps1: the optimized build, -fprofile-use, same hardware flags
   install   the stage-1 package of that version is removed and the stage-2 build added in its place
@@ -31,8 +34,9 @@ gfx1101 only, STRATA_NATIVE_EXPERTS=ON, STRATA_PORTABLE=OFF.
 param(
     [int]$BuildNumber = 37,
     [string]$Config = '',
+    [string]$PromptFile = '',        # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
-    [int]$MaxNew = 512,
+    [int]$MaxNew = 2000,
     [ValidateSet('all','version','stage1','package1','collect','merge','stage2','install','shape')]
     [string]$From = 'all',
     [switch]$Lto,
@@ -64,6 +68,22 @@ $Log   = Join-Path $Root "pgo-full-$Stamp.log"
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
 function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
 
+# ---------- the collection load: ONE request with the whole test_novel.md, 2000 new tokens ----------
+# One long document is a better sample than four short stories: it covers a long prefill and a long decode,
+# which is what a real session does. -PromptFile '' goes back to the built-in -Prompts.
+$PromptGiven = $PSBoundParameters.ContainsKey('PromptFile')
+if (-not $PromptGiven) { $PromptFile = Join-Path $PSScriptRoot 'test_novel.md' }
+if ($PromptFile) {
+    if (-not (Test-Path $PromptFile)) {
+        Fail "no prompt file at '$PromptFile' - fix the path, or pass -PromptFile '' to use the built-in prompts"
+    }
+    $LoadArgs = @('--prompt-file', $PromptFile)
+    $LoadText = "{0} ({1:N0} bytes) as one prompt" -f (Split-Path $PromptFile -Leaf), (Get-Item $PromptFile).Length
+} else {
+    $LoadArgs = @('--prompts') + $Prompts
+    $LoadText = "the built-in prompts: $($Prompts -join ' | ')"
+}
+
 $stages = 'version','stage1','package1','collect','merge','stage2','install','shape'
 $startIdx = if ($From -eq 'all') { 0 } else { [Array]::IndexOf($stages, $From) }
 function Want([string]$s) { return ([Array]::IndexOf($stages, $s) -ge $startIdx) }
@@ -72,7 +92,7 @@ Say "================ pgo_full_build ($($stages -join ' > ')) from: $From"
 Say "engine source  : $Src"
 Say "engine library : $EngDir"
 Say "launch profile : $Config"
-Say "prompts        : $($Prompts -join ' | ') (max-new $MaxNew)"
+Say "collect load   : $LoadText, max-new $MaxNew"
 
 # ---------- preflight: fail before a 40-minute build, not in the middle of it ----------
 foreach ($need in @("$Src/CMakeLists.txt", $Config, "$PSScriptRoot/build_hip_pgo1.ps1", "$PSScriptRoot/build_hip_pgo2.ps1",
@@ -172,7 +192,7 @@ if ($DryRun) {
     } else {
         Say "shape engine   : none (-Shape q4_lite adds the Qwen4-35B-A3B engine: build_hip_q4lite.ps1 + its own PGO, pgo_q4lite.ps1)"
     }
-    Say "collect would send: $($Prompts -join ' | ') at max-new $MaxNew, engine args from $Config"
+    Say "collect would send: $($LoadText) at max-new $MaxNew, engine args from $Config"
     Say "then: switch to the new arm with   strata components use $Pkg"
     exit 0
 }
@@ -235,7 +255,7 @@ if (Want 'collect') {
     $collectLog = Join-Path $Root "pgo-full-$Stamp-collect.log"
     $probeArgs = @((Join-Path $PSScriptRoot 'pgo_agent_probe.py'), '--exe', (Join-Path $EngDir "$Pkg\strata.exe"),
                    '--config', $Config, '--profile-dir', $RunDir, '--max-new', "$MaxNew",
-                   '--ready-timeout', '2700', '--request-timeout', '1800', '--prompts') + $Prompts
+                   '--ready-timeout', '2700', '--request-timeout', '1800') + $LoadArgs
     Say "--- collect : $Py $($probeArgs -join ' ')"
     & $Py @probeArgs 2>&1 | Tee-Object -FilePath $collectLog | ForEach-Object { "    $_" }
     $code = $LASTEXITCODE

@@ -21,6 +21,12 @@ What it does, step by step -- the same order server.py uses:
 
 Usage (the pipeline calls it; run by hand to re-collect):
   python pgo_agent_probe.py --exe "<engine library>\\0.1.70.37-windows-x86_64-hip-local\\strata.exe"
+  python pgo_agent_probe.py --exe <...> --prompt-file ..\\test_novel.md --max-new 2000
+  python pgo_agent_probe.py --exe <...> --prompt-file ..\\test_novel.md --max-new 2000 --dry-run
+
+--prompt-file sends the whole file as ONE request. The build scripts use that by default (test_novel.md,
+2000 new tokens) instead of the four short story prompts: one long document turn covers long prefill and a
+long decode, which is the load the profile should describe.
 """
 
 import argparse
@@ -43,6 +49,12 @@ QUIT_WAIT_S, TERM_WAIT_S, KILL_WAIT_S = 20, 5, 20
 
 def log(msg):
     print("{0}  {1}".format(time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def preview(text, limit=70):
+    """A prompt for the log: one line, short. A 20,000-character document must not be dumped into a step log."""
+    one = " ".join(text.split())
+    return one if len(one) <= limit else one[:limit] + "..."
 
 
 def load_tokenizer(tdir, ST):
@@ -186,6 +198,9 @@ def main():
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="launch profile to copy the engine's args from")
     ap.add_argument("--exe", required=True, help="strata.exe to drive (the instrumented stage-1 build)")
     ap.add_argument("--prompts", nargs="*", default=DEFAULT_PROMPTS, help="prompts to send, in order")
+    ap.add_argument("--prompt-file", default="",
+                    help="ONE prompt, read from this file (overrides --prompts): the whole file is a single request, "
+                         "the way a real long-document turn arrives, so the sample covers long prefill + long decode")
     ap.add_argument("--max-new", type=int, default=512, help="max new tokens per request")
     ap.add_argument("--profile-dir", default=str(WORK / "pgo-profiles" / "agent-run"),
                     help="where this run's .profraw files go (LLVM_PROFILE_FILE)")
@@ -225,6 +240,23 @@ def main():
             log("fix: pwsh -File {0} -Pkg {1}".format((ROOT / "add_local_engine_data.ps1"), exe.parent.name))
             return 2
         log("(not an installed package folder, continuing anyway)")
+
+    # The load: either the built-in story prompts, or ONE long document from a file (the default in the
+    # build scripts: tools/hip-local/test_novel.md as the whole prompt, 2000 new tokens).
+    if a.prompt_file:
+        pfile = Path(a.prompt_file)
+        if not pfile.is_file():
+            log("no such prompt file: {0}".format(pfile))
+            return 2
+        text = pfile.read_text(encoding="utf-8", errors="replace")
+        if not text.strip():
+            log("the prompt file is empty: {0}".format(pfile))
+            return 2
+        prompts = [text]
+        log("prompt file : {0}  ({1:,} chars)".format(pfile, len(text)))
+    else:
+        prompts = list(a.prompts)
+
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     args = list(cfg.get("args") or [])
     if not args:
@@ -248,12 +280,12 @@ def main():
 
     if a.dry_run:
         total = 0
-        for p in a.prompts:
+        for p in prompts:
             n = len(tok.encode(wrap_chat(p), parse_special=True))
             total += n
-            log("prompt {0!r}: {1} tokens".format(p, n))
+            log("prompt {0!r}: {1:,} chars, {2:,} tokens".format(preview(p), len(p), n))
         log("dry-run ok: {0} prompts, {1} prompt tokens in all, max-new {2} -> up to {3} new tokens".format(
-            len(a.prompts), total, a.max_new, len(a.prompts) * a.max_new))
+            len(prompts), total, a.max_new, len(prompts) * a.max_new))
         return 0
 
     profile_dir = Path(a.profile_dir)
@@ -275,7 +307,9 @@ def main():
     log("cwd      : {0}".format(cfg.get("cwd")))
     log("profiles : {0}".format(env["LLVM_PROFILE_FILE"]))
     log("args     : {0}".format(" ".join(args)))
-    log("prompts  : {0} x max-new {1}".format(len(a.prompts), a.max_new))
+    log("prompts  : {0} x max-new {1}".format(len(prompts), a.max_new))
+    if len(prompts) == 1:
+        log("prompt   : {0!r} ({1:,} chars)".format(preview(prompts[0]), len(prompts[0])))
 
     sampler = {}
     for key, field in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
@@ -296,13 +330,13 @@ def main():
         try:
             ready = read_until(proc, ("READY",), t0 + a.ready_timeout, "READY")
             log("ready after {0:.0f}s: {1}".format(time.time() - t0, ready))
-            for n, p in enumerate(a.prompts, 1):
+            for n, p in enumerate(prompts, 1):
                 ids = tok.encode(wrap_chat(p), parse_special=True)
-                log("[{0}/{1}] {2!r}: {3} prompt tokens".format(n, len(a.prompts), p, len(ids)))
+                log("[{0}/{1}] {2!r}: {3:,} chars, {4:,} prompt tokens".format(n, len(prompts), preview(p), len(p), len(ids)))
                 emitted, secs = send_request(proc, ids, a.max_new, sampler, time.time() + a.request_timeout)
                 rate = emitted / secs if secs else 0.0
-                log("[{0}/{1}] done: {2} tokens in {3:.1f}s = {4:.1f} tok/s".format(n, len(a.prompts), emitted, secs, rate))
-                results.append({"prompt": p, "prompt_tokens": len(ids), "tokens": emitted,
+                log("[{0}/{1}] done: {2} tokens in {3:.1f}s = {4:.1f} tok/s".format(n, len(prompts), emitted, secs, rate))
+                results.append({"prompt": preview(p, 100), "prompt_tokens": len(ids), "tokens": emitted,
                                 "seconds": round(secs, 1), "tok_s": round(rate, 2)})
         except RuntimeError as e:
             log("FAILED: {0}".format(e))

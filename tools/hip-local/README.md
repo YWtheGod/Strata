@@ -66,6 +66,21 @@ Steps 3–4 piece by piece: `build_hip_pgo1.ps1`, then `pgo_collect.ps1` for scr
 `pgo_agent_session.ps1` + `pgo_agent_probe.py` to drive an agent session through the API so the profile
 matches the traffic the machine actually carries.
 
+### What the collection sends now
+
+One request, not four: the prompt is the whole `test_novel.md` in this folder (56,296 bytes, **14,309
+prompt tokens** by the pack's own tokenizer — measured 12-06) and the engine is asked for **2000 new
+tokens**. A long document covers a long prefill *and* a long decode, which is what a real long-document
+turn costs; four 13-token stories only ever described the decode loop's first steps.
+
+- `-PromptFile <path>` collects with another document; `-PromptFile ''` goes back to the four built-in
+  story prompts; `-MaxNew` changes the 2000 (with `-PromptFile ''` it applies to each story, so pass
+  `-MaxNew 512` to reproduce the old run exactly).
+- The probe reports the prompt as `19000 chars, 14309 tokens` before it starts, and refuses a missing file
+  before anything is stopped.
+- Both shape programs get the same document, each with its own launch profile, so `pgo_q4lite.ps1` collects
+  the same load twice (qw4u's `strata.exe`, then qw4b's `strata-q4-lite.exe`).
+
 One PowerShell trap cost a whole run: `-output=$Out` on `llvm-profdata` is split into tokens, the tool
 exits 0 and writes no file. Pass it as one quoted argument.
 

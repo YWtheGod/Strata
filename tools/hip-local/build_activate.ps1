@@ -39,7 +39,8 @@ param(
     [ValidateSet('all', 'version', 'stage1', 'package1', 'collect', 'merge', 'stage2', 'install', 'shape', 'activate')]
     [string]$From = 'all',
     [ValidateSet('q4_lite', '')][string]$Shape = 'q4_lite',
-    [int]$MaxNew = 512,
+    [int]$MaxNew = 2000,
+    [string]$PromptFile = '',       # the collection's single prompt; '' = the four built-in prompts
     [switch]$Lto,
     [switch]$IgnoreSourceDrift,
     [switch]$NoServe,                # activate both, do not start serving
@@ -187,6 +188,7 @@ if ($DryRun) {
     if ($Shape) { $inner += @('-Shape', $Shape) }
     if ($Lto) { $inner += '-Lto' }
     if ($IgnoreSourceDrift) { $inner += '-IgnoreSourceDrift' }
+    if ($PSBoundParameters.ContainsKey('PromptFile')) { $inner += @('-PromptFile', $PromptFile) }
     Say "================ dry run: nothing was built, packaged, pinned, stopped or started"
     Say ("engine package on disk : {0} -> installed: {1}" -f $Pkg, (Test-Path (Join-Path $EngDir "$Pkg\strata.exe")))
     if ($ShapeDir) { Say ("shape package on disk  : {0} -> installed: {1}" -f $ShapePkg, (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe"))) }
@@ -239,6 +241,7 @@ if ($fromActivate) {
     if ($Shape) { $inner += @('-Shape', $Shape) }
     if ($Lto) { $inner += '-Lto' }
     if ($IgnoreSourceDrift) { $inner += '-IgnoreSourceDrift' }
+    if ($PSBoundParameters.ContainsKey('PromptFile')) { $inner += @('-PromptFile', $PromptFile) }
     $code = RunStep 'build' (Join-Path $PSScriptRoot 'pgo_full_build.ps1') $inner
     if ($code -ne 0) {
         Say "nothing was activated: the build pass stopped before the stage that installs, or in the shape pass."
