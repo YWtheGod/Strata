@@ -8,6 +8,7 @@ back on the result.
   .\build_activate.ps1 -Preset qw4u            # what to serve afterwards (default: whatever was serving)
   .\build_activate.ps1 -BuildNumber 38         # next arm
   .\build_activate.ps1 -From collect           # resume: stage 1 is built and packaged
+  .\build_activate.ps1 -From activate         # build nothing: pin the packages already installed, then serve
   .\build_activate.ps1 -Shape ''               # the Strata engine only
   .\build_activate.ps1 -Lto                    # stage 2 with ThinLTO (unmeasured)
 
@@ -26,13 +27,16 @@ the end unless -NoServe.  Measured on this machine: the Strata engine's pass alo
 the shape engine's adds its own two collections, and a collection loads the model.  Both are slow steps, so run it
 when nothing needs the local model.
 
+-From activate is the way back in after a run that stopped late: the packages are installed, so it skips the build
+pass, checks both are on disk, and does only the part that was left - the two pins and serving.
+
 IF IT STOPS:  the script says at which step, and the last line it prints is how to bring serving back, and how to
 put both pins back where they were.
 #>
 param(
     [int]$BuildNumber = 37,
     [string]$Preset = '',            # what to serve afterwards; '' = whatever is serving now, else paths.ps1's
-    [ValidateSet('all', 'version', 'stage1', 'package1', 'collect', 'merge', 'stage2', 'install', 'shape')]
+    [ValidateSet('all', 'version', 'stage1', 'package1', 'collect', 'merge', 'stage2', 'install', 'shape', 'activate')]
     [string]$From = 'all',
     [ValidateSet('q4_lite', '')][string]$Shape = 'q4_lite',
     [int]$MaxNew = 512,
@@ -56,9 +60,25 @@ $EngDir   = Join-Path $StrataRoot 'components\engine'
 $ShapeName = if ($Shape) { $Shape } else { '' }
 $ShapeDir = if ($ShapeName) { Join-Path $StrataRoot "components\shapes\$ShapeName\engine" } else { '' }
 $ShapeState = if ($ShapeName) { Join-Path $StrataRoot "components\shapes\$ShapeName\.updates\state.json" } else { '' }
+# -From activate: the packages are already installed (a run that stopped late), so skip the build pass.
+$fromActivate = ($From -eq 'activate')
 
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
-function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
+function VersionLine {
+    # The `project(strata VERSION x.y.z.n)` line as the source has it right now; '' when there is none.
+    $m = [regex]::Match((Get-Content (Join-Path $RepoRoot 'engine\CMakeLists.txt') -Raw),
+                        '(?m)^project\(strata VERSION \d+\.\d+\.\d+(?:\.\d+)?')
+    if ($m.Success) { return $m.Value.TrimEnd() }
+    return ''
+}
+function Fail([string]$m) {
+    Say "STOP: $m"
+    if ($SourceBefore -and (VersionLine) -ne $SourceBefore) {
+        Say ("source version : the build's number is in engine/CMakeLists.txt ('{0}') for this run's package name - " +
+             "'git checkout -- engine/CMakeLists.txt' before you commit or run tools/check" -f (VersionLine))
+    }
+    Say "log: $Log"; exit 1
+}
 # Write-Host in every helper on purpose: Write-Output would put log text into the success stream and a function
 # that called it would return lines where the caller expects a value (see powershell-traps-local).
 
@@ -104,8 +124,22 @@ function RunStep([string]$name, [string]$file, [array]$argv) {
     Say "--- $name exit $code (step log: $stepLog)"
     return [int]$code
 }
+function PutVersionBack {
+    # pgo_full_build.ps1 writes `project(strata VERSION 0.1.75.37)` so the built exe reports the package number;
+    # that line is a local change which `tools/check` (release manifest) then flags.  A FINISHED run puts the
+    # source back - the number lives on in the package name.  A run that stopped early leaves it alone: the
+    # resume stages (`-From collect`, `-From activate`) derive the package name from that line.
+    if (-not $SourceBefore) { return }
+    $now = VersionLine
+    if (-not $now -or $now -eq $SourceBefore) { return }
+    $path = Join-Path $RepoRoot 'engine\CMakeLists.txt'
+    $new = [regex]::Replace((Get-Content $path -Raw), '(?m)^project\(strata VERSION \d+\.\d+\.\d+(?:\.\d+)?', $SourceBefore)
+    [IO.File]::WriteAllText($path, $new, (New-Object Text.UTF8Encoding($false)))
+    Say "source version : '$now' -> '$SourceBefore'  (the build's number is in the package name, not in the source)"
+}
 
 # ---------- what is in use now: both pins, and what is serving ----------
+$SourceBefore = VersionLine      # what a finished run puts engine/CMakeLists.txt back to (see PutVersionBack)
 $PrevEngine = ActiveEngine
 $PrevShape  = ShapePin
 $running    = ServingList
@@ -157,21 +191,29 @@ if ($DryRun) {
     Say ("engine package on disk : {0} -> installed: {1}" -f $Pkg, (Test-Path (Join-Path $EngDir "$Pkg\strata.exe")))
     if ($ShapeDir) { Say ("shape package on disk  : {0} -> installed: {1}" -f $ShapePkg, (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe"))) }
     Say "would run, in order:"
-    $stageText = if ($From -eq 'shape') { 'shape (pgo_q4lite.ps1 only)' }
-                 elseif ($From -eq 'all') { 'version > stage1 > package1 > collect > merge > stage2 > install' }
-                 else { "$From onward" }
-    if ($Shape -and $From -ne 'shape') { $stageText = "$stageText > $Shape" }
     $n = 0
-    Say ("  {0}. pwsh -File pgo_full_build.ps1 {1}" -f (++$n), ($inner -join ' '))
-    Say ("     its own stages: {0}; it leaves serving stopped" -f $stageText)
+    if ($fromActivate) {
+        Say "  (no build: -From activate uses the packages already installed - a missing one stops the run below)"
+        $stopWhen = 'only if something is serving now'
+    } else {
+        $stageText = if ($From -eq 'shape') { 'shape (pgo_q4lite.ps1 only)' }
+                     elseif ($From -eq 'all') { 'version > stage1 > package1 > collect > merge > stage2 > install' }
+                     else { "$From onward" }
+        if ($Shape -and $From -ne 'shape') { $stageText = "$stageText > $Shape" }
+        Say ("  {0}. pwsh -File pgo_full_build.ps1 {1}" -f (++$n), ($inner -join ' '))
+        Say ("     its own stages: {0}; it leaves serving stopped" -f $stageText)
+        $stopWhen = 'only if something is serving when the build pass ends'
+    }
     if ($From -ne 'shape') {
-        Say ("  {0}. strata launch --stop        (only if something is serving when step {1} ends)" -f (++$n), ($n - 1))
+        Say ("  {0}. strata launch --stop        ({1})" -f (++$n), $stopWhen)
         Say ("  {0}. strata components use {1}     <- activates the Strata engine" -f (++$n), $Pkg)
     } else {
         Say ("  (skipped: -From shape rebuilds only the shape engine, so the Strata engine's pin stays '{0}')" -f $(if ($PrevEngine) { $PrevEngine } else { '(none)' }))
     }
     if ($ShapeDir) {
-        $shapeNote = if (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe")) { 'already on disk; the shape pass re-pins it' } else { 'not on disk; the shape pass packages it first' }
+        $shapeNote = if (-not (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe"))) { 'not on disk: the shape pass packages it first, so -From activate would stop here' }
+                     elseif ($fromActivate) { 'already on disk; this run pins it' }
+                     else { 'already on disk; the shape pass re-pins it' }
         Say ("  {0}. shape pin {1}\{2}: {3}   (add_local_shape_build.ps1 -Use)" -f (++$n), $ShapeName, $ShapePkg, $shapeNote)
     }
     if (-not $NoServe) { Say ("  {0}. strata launch --preset $ServePreset --yes --no-tui --restart" -f (++$n)) }
@@ -184,16 +226,28 @@ if ($DryRun) {
 }
 
 # ---------- 1. the build pass: both engines, instrumented then optimized ----------
-$inner = @('-BuildNumber', "$BuildNumber", '-From', $From, '-MaxNew', "$MaxNew")
-if ($Shape) { $inner += @('-Shape', $Shape) }
-if ($Lto) { $inner += '-Lto' }
-if ($IgnoreSourceDrift) { $inner += '-IgnoreSourceDrift' }
-$code = RunStep 'build' (Join-Path $PSScriptRoot 'pgo_full_build.ps1') $inner
-if ($code -ne 0) {
-    Say "nothing was activated: the build pass stopped before the stage that installs, or in the shape pass."
-    Say "bringing serving back (it was stopped for the collection): strata launch --preset $ServePreset --yes --no-tui"
-    Say "pins are still what they were: engine='$(if ($PrevEngine) { $PrevEngine } else { '(none)' })' shape='$(if ($PrevShape) { $PrevShape } else { '(none)' })'"
-    Fail "the build pass failed (exit $code) - see the step log above"
+if ($fromActivate) {
+    Say "build pass     : skipped (-From activate: the packages are installed; this run only pins and serves)"
+    if (-not (Test-Path (Join-Path $EngDir "$Pkg\strata.exe"))) {
+        Fail "no installed Strata engine at $EngDir\$Pkg - build it (pgo_full_build.ps1), or drop -From activate"
+    }
+    if ($ShapeDir -and -not (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe"))) {
+        Fail "no installed $ShapeName engine at $ShapeDir\$ShapePkg - build it (pgo_q4lite.ps1), or pass -From activate -Shape '' for the Strata engine only"
+    }
+} else {
+    $inner = @('-BuildNumber', "$BuildNumber", '-From', $From, '-MaxNew', "$MaxNew")
+    if ($Shape) { $inner += @('-Shape', $Shape) }
+    if ($Lto) { $inner += '-Lto' }
+    if ($IgnoreSourceDrift) { $inner += '-IgnoreSourceDrift' }
+    $code = RunStep 'build' (Join-Path $PSScriptRoot 'pgo_full_build.ps1') $inner
+    if ($code -ne 0) {
+        Say "nothing was activated: the build pass stopped before the stage that installs, or in the shape pass."
+        if ((ServingCount) -gt 0) { Say "serving        : still up - the pass stopped before the collection" }
+        else { Say "serving        : stopped for the collection - start it again: strata launch --preset $ServePreset --yes --no-tui" }
+        Say "resume         : -From <the step its log names>; the shape pass resumes with pgo_q4lite.ps1 -From collect -RestartServe"
+        Say "pins are still what they were: engine='$(if ($PrevEngine) { $PrevEngine } else { '(none)' })' shape='$(if ($PrevShape) { $PrevShape } else { '(none)' })'"
+        Fail "the build pass failed (exit $code) - see the step log above"
+    }
 }
 
 # ---------- 2. nothing may be serving while a pin is written ----------
@@ -256,6 +310,8 @@ if ($NoServe) {
     if ($now.Count -gt 0) { Say ("serving        : {0} ({1} at {2}) - the model load is still running, watch 'strata launch --status'" -f $now[0].name, $now[0].state, $now[0].url) }
     else { Say "serving        : started, not registered yet - watch 'strata launch --status'" }
 }
+
+PutVersionBack
 
 Say "================ done"
 Say "Strata engine  : $(if ($From -eq 'shape') { "(unchanged) $(if ($PrevEngine) { $PrevEngine } else { '(none)' })" } else { "$Pkg  (active)" })"

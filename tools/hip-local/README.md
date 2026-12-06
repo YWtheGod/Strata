@@ -79,7 +79,12 @@ exits 0 and writes no file. Pass it as one quoted argument.
 .\build_activate.ps1 -NoServe       # activate both, leave serving stopped
 .\build_activate.ps1 -Shape ''      # the Strata engine only
 .\build_activate.ps1 -From collect  # resume a run whose stage 1 is built and packaged
+.\build_activate.ps1 -From activate # build nothing: pin the packages already installed, then serve
 ```
+
+`-From activate` is the way back in after a run that stopped late: it skips the build pass, refuses early
+(before stopping serving) when a package it is supposed to pin is not on disk, and does only the two pins
+and the restart.
 
 It calls `pgo_full_build.ps1 -Shape q4_lite`, then activates what that pass installed:
 
@@ -213,6 +218,11 @@ Three things cost time here and are now in the scripts:
   `q4_elastic.cu` writes that one comparison as a ternary.
 - The collector runs `strata-q4-lite.exe` from the **package**, with the package's `rocm\bin` first on `PATH`: a build
   folder has the exe but no Tensile data, and a HIP engine without it dies at GPU init, after the weights are in.
+- Where that Tensile data sits differs by package kind, and `pgo_agent_probe.py` checks both places: a local engine
+  package made by `add_local_build.ps1` has `rocblas\` and `hipblaslt\` at the top level, a released shape package
+  keeps them under `rocm\bin` (its `BUILD.json` says `lib_dirs: ["rocm/bin"]`). Checking only the top level refused a
+  q4_lite package that carried the data correctly and stopped a build whose Strata engine had already installed
+  (12-06).
 
 ## Measuring an arm
 

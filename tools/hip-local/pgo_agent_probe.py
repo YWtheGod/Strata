@@ -162,6 +162,25 @@ def shutdown(proc):
     return "kill"
 
 
+def gemm_data_dirs(pkg):
+    """The folders a HIP engine reads its rocBLAS / hipBLASLt data from.
+
+    `strata components add-build` copies the data into the package's top level (add_local_build.ps1
+    puts rocblas/, hipblaslt/, rocm/ and tuning/ there). A released shape package instead keeps it
+    under `rocm/bin` and says so in BUILD.json's `lib_dirs`; the launcher puts that folder on PATH.
+    Looking only at the top level made this guard fire on a q4_lite package that carried its data
+    correctly, and stopped a build whose Strata engine had already been installed.
+    """
+    dirs = [pkg]
+    try:
+        manifest = json.loads((pkg / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    for rel in manifest.get("lib_dirs") or []:
+        dirs.append(pkg / str(rel).replace("/", os.sep))
+    return dirs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="launch profile to copy the engine's args from")
@@ -186,19 +205,26 @@ def main():
     if not exe.exists():
         log("no such engine binary: {0}".format(exe))
         return 2
-    # A HIP engine reads its GEMM data from <exe folder>/rocblas/library, and `strata components
-    # add-build` does not copy that folder (terminal/strata_control/local_engine.py::_files skips
-    # subfolders). Without it the engine dies about 50 s into GPU init, long after the weights are
-    # in, and never answers READY - the run then looks like a timeout. Catch it before the load.
-    missing = [lib for lib in ("rocblas", "hipblaslt") if not (exe.parent / lib).exists()]
+    # A HIP engine reads its GEMM data from beside itself (top level after add-build copies it there,
+    # or a `lib_dirs` folder such as rocm/bin in a released shape package). Without it the engine
+    # dies about 50 s into GPU init, long after the weights are in, and never answers READY - the run
+    # then looks like a timeout. Catch it before the load.
+    dirs = gemm_data_dirs(exe.parent)
+    missing = [lib for lib in ("rocblas", "hipblaslt") if not any((d / lib).exists() for d in dirs)]
     if missing:
-        log("the engine folder has no {0} - GPU init will fail with a rocBLAS Tensile error".format(
+        log("no {0} for the GPU's GEMM data - GPU init will fail with a rocBLAS Tensile error".format(
             " / ".join(missing)))
-        in_library = "components" in str(exe.parent.parent).replace("\\", "/").lower()
-        if in_library:
+        for d in dirs:
+            log("  looked in {0}".format(d))
+        parents = [p.name.lower() for p in exe.parents[:4]]
+        if "shapes" in parents:
+            log("fix: re-package the shape engine: pwsh -File {0} -Shape {1} -Force".format(
+                ROOT / "add_local_shape_build.ps1", exe.parents[2].name))
+            return 2
+        if "components" in parents:
             log("fix: pwsh -File {0} -Pkg {1}".format((ROOT / "add_local_engine_data.ps1"), exe.parent.name))
             return 2
-        log("(not an engine-library folder, continuing anyway)")
+        log("(not an installed package folder, continuing anyway)")
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     args = list(cfg.get("args") or [])
     if not args:
