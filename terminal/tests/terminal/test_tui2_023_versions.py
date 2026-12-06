@@ -40,24 +40,24 @@ class VersionBump(unittest.TestCase):
         # nocache (local branch): Control and the engine packages this machine builds carry a fourth number, .37, because
         # that is how the local build tools tell a local package from a released one (tools/packaging/package_control_local.py
         # ::newest_official reads "at most three parts" as official, and tools/hip-local/add_local_build.ps1 names the engine
-        # package after the version its binary reports).  The released number is main's, 0.1.73; this tree builds 0.1.73.37.
-        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.25")
-        self.assertEqual(strata_cli.version(), "0.1.73.37")          # the CMake project version: Control
-        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.73.37")
-        self.assertIn('STRATA_VERSION="0.1.73-metal"', (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8"))
+        # package after the version its binary reports).  The released number is main's, 0.1.75 (Control 0.1.75.2); this tree builds 0.1.75.37.
+        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.28")
+        self.assertEqual(strata_cli.version(), "0.1.75.37")          # the CMake project version: Control
+        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.75.37")
+        self.assertIn('STRATA_VERSION="0.1.75.1-metal"', (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8"))
 
     def test_every_place_the_app_version_lives_says_0_2_3(self):
-        self.assertEqual(first("../app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "0.2.25")
+        self.assertEqual(first("../app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "0.2.28")
         lock = (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.lock").read_text(encoding="utf-8")
-        self.assertRegex(lock, r'name = "strata-desktop"\r?\nversion = "0.2.25"')
-        self.assertEqual(json.loads((ROOT.parent / "app" / "desktop" / "package.json").read_text(encoding="utf-8"))["version"], "0.2.25")
+        self.assertRegex(lock, r'name = "strata-desktop"\r?\nversion = "0.2.28"')
+        self.assertEqual(json.loads((ROOT.parent / "app" / "desktop" / "package.json").read_text(encoding="utf-8"))["version"], "0.2.28")
         host = json.loads((ROOT.parent / "app" / "host" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(host["version"], "0.2.25")
+        self.assertEqual(host["version"], "0.2.28")
         locked = json.loads((ROOT.parent / "app" / "host" / "package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual((locked["version"], locked["packages"][""]["version"]), ("0.2.25", "0.2.25"))
+        self.assertEqual((locked["version"], locked["packages"][""]["version"]), ("0.2.28", "0.2.28"))
 
     def test_the_documents_that_state_the_current_version_agree(self):
-        self.assertIn("Version 0.2.25, engine 0.1.73.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn("Version 0.2.28, engine 0.1.74.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
         for name in ("README.md", "docs/lang/README.de.md", "docs/lang/README.es.md", "docs/lang/README.fr.md", "docs/lang/README.ja.md", "docs/lang/README.pl.md", "docs/lang/README.pt-BR.md", "docs/lang/README.zh-CN.md"):
             text = (ROOT.parent / name).read_text(encoding="utf-8")
             self.assertRegex(text, r"Strata-0[.]2[.][0-9]+-", name)       # (the restyled READMEs state the app version through the download buttons; their owner moves them to the release)
@@ -66,7 +66,7 @@ class VersionBump(unittest.TestCase):
     def test_version_prints_the_product_and_the_build(self):
         done = subprocess.run([sys.executable, str(ROOT / "strata.py"), "--version"], capture_output=True, text=True, cwd=str(ROOT),
                               env={**os.environ, "STRATA_NO_HANDOVER": "1"})
-        self.assertTrue(done.stdout.startswith("strata 0.2.25 (build 0.1.73.37;"), done.stdout)
+        self.assertTrue(done.stdout.startswith("strata 0.2.28 (build 0.1.75.37;"), done.stdout)
 
 
 class UpdateFromTheLastRelease(test_updater.UpdaterCase):
