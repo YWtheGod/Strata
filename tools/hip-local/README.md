@@ -69,6 +69,35 @@ matches the traffic the machine actually carries.
 One PowerShell trap cost a whole run: `-output=$Out` on `llvm-profdata` is split into tokens, the tool
 exits 0 and writes no file. Pass it as one quoted argument.
 
+## One command: build, deploy, activate, serve
+
+`build_activate.ps1` is the same pass with the last step done for you, meant for a person at the keyboard:
+
+```powershell
+.\build_activate.ps1 -DryRun        # both engines' plan, the exact commands, nothing touched
+.\build_activate.ps1                # build x2 each -> deploy -> pin BOTH -> serve again
+.\build_activate.ps1 -NoServe       # activate both, leave serving stopped
+.\build_activate.ps1 -Shape ''      # the Strata engine only
+.\build_activate.ps1 -From collect  # resume a run whose stage 1 is built and packaged
+```
+
+It calls `pgo_full_build.ps1 -Shape q4_lite`, then activates what that pass installed:
+
+| engine | package | activated by |
+| --- | --- | --- |
+| Strata | `components\engine\<version>-windows-x86_64-hip-local` | `strata components use <pkg>` |
+| q4_lite | `components\shapes\q4_lite\engine\<version>-...-local` | the shape's pin (`add_local_shape_build.ps1 -Use`) |
+
+Why it exists: `pgo_full_build.ps1` deliberately leaves the Strata engine's pin where it found it, so its
+new package verifies and then sits unused until somebody switches by hand. Two pins in two components, so
+activating one never undoes the other. Activation needs nothing serving (`use` answers exit 7 and changes
+nothing while a model runs — measured 12-06), so the script stops first, waits for the process to go, then
+switches.
+
+Costs: serving stops at the first collection and comes back at the end; the Strata engine's pass alone was
+14 minutes (12-04), the shape engine's adds two model loads. `-Preset` defaults to whatever was serving
+before; with more than one model up, only that one comes back.
+
 ## Into the engine library
 
 A self-built engine becomes a component named `<version>-windows-x86_64-hip-local`, `"local": true`,
@@ -162,6 +191,7 @@ each into the shape's engine folder, and pins the last one, so afterwards every 
 .\pgo_q4lite.ps1 -RestartServe -Preset qw4u               # build x2 -> deploy -> activate -> serve on it
 .\pgo_full_build.ps1 -Shape q4_lite                       # the Strata engine's stages, then the shape's
 .\pgo_q4lite.ps1 -From collect                            # resume: stage 1 is built and packaged
+.\build_activate.ps1                                      # both engines, and the Strata one activated too
 
 .\build_hip_q4lite.ps1 -Stage 0                           # without PGO: build, then the two lines below
 .\add_local_shape_build.ps1 -Use                          # package whatever is built and pin it
