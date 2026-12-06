@@ -38,14 +38,21 @@ What it does, in order:
             then QUIT - the exit is what writes the .profraw
   merge     pgo_merge.ps1, once per program: the .profraw files -> that program's combined.profdata
   shape2    build_hip_q4lite.ps1 -Stage 2 -ProfData <main> -SoloProfData <solo>: the optimized pair
-  install   the stage-1 package of that version is removed and the stage-2 build added in its place
+  install   the stage-1 package of that version is removed and the stage-2 build added in its place, AS THE SHAPE'S
+            PINNED ENGINE (add_local_shape_build.ps1 -Use): a local package is never picked by itself
+            (engine_component.resolve, #5114), so without that pin the optimized pair would sit there unused
 
 Note what PGO can and cannot cover here: a profile describes the prompts that were collected, on that model and this
 card.  Collect with the setup you actually serve - the defaults do, because they read the served run configs.
 
 Serving IS stopped before the collections (one RX 7800 XT, 16 GB: only one engine fits) and only restarted with
--RestartServe.  Nothing else about the running system is changed: no pin exists for a shape engine (the newest
-installed package is what a start uses), so the stage-2 package is what the next start of that model picks up.
+-RestartServe -Preset <preset> (default: the name of the profile that arm collected with, qw4u here).  Nothing else
+about the running system is changed; the pin that install writes is what makes the stage-2 package the one every
+later start of that model picks up, and -Unpin on add_local_shape_build.ps1 puts the official package back.
+
+So this one script is build (both programs, instrumented then optimized) + deploy (packaged into the shape's engine
+folder) + activate (pinned, and serving restarted with -RestartServe).  The only step it cannot do is the first
+measurement: the optimization only pays off after you have checked it on your own prompts.
 #>
 param(
     [int]$BuildNumber = 37,

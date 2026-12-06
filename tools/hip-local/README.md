@@ -118,8 +118,9 @@ A Qwen4 model of the `q4_lite` shape is **not** served by the Strata engine: it 
 That pair is what the official `0.1.74-windows-x86_64-hip-rdna3` package is (measured here: `BUILD.json` source
 `release 0.2.26 766fd0920035`, rocm 10.2.0, hipblaslt 100500, archs gfx1100/1101/1102/1151, 1057 files / 615 MB;
 `strata --geometry` = q4_lite, `strata-q4-lite --version` = `strata-q4-lite 0.1.74`; the picture readers are
-`strata-vision.exe` + `strata-vision-hip.exe`, and the manifest is signed). There is **no pin** for a shape engine:
-the newest installed package is what a start resolves, so nothing has to be switched — only restarted.
+`strata-vision.exe` + `strata-vision-hip.exe`, and the manifest is signed). An **official** package needs no pin:
+the newest installed official package is what a start resolves. An engine built here does need one, because
+`resolve()` never picks a local package by itself (see below).
 
 | script | what it does |
 | --- | --- |
@@ -152,11 +153,18 @@ arguments — the model that is actually served — and `-SoloConfig` (default: 
 the standalone with qw4b's. A program whose profile cannot be found is built without PGO and the script says so; the
 other one still gets its own profile.
 
+`pgo_q4lite.ps1` is the one command for the whole thing. It runs both builds (instrumented, then optimized), packages
+each into the shape's engine folder, and pins the last one, so afterwards every start of that model uses it; add
+`-RestartServe` to also put serving on it in the same run:
+
 ```powershell
-.\build_hip_q4lite.ps1                    # stage 0: what to package and serve
-.\pgo_q4lite.ps1 -DryRun                  # the plan: profile found, version, package name
-.\pgo_q4lite.ps1                          # instrumented -> collect -> optimized -> installed
-.\pgo_full_build.ps1 -Shape q4_lite       # the Strata engine's stages, then the shape's
+.\pgo_q4lite.ps1 -DryRun                                  # the plan: profiles found, version, package name
+.\pgo_q4lite.ps1 -RestartServe -Preset qw4u               # build x2 -> deploy -> activate -> serve on it
+.\pgo_full_build.ps1 -Shape q4_lite                       # the Strata engine's stages, then the shape's
+.\pgo_q4lite.ps1 -From collect                            # resume: stage 1 is built and packaged
+
+.\build_hip_q4lite.ps1 -Stage 0                           # without PGO: build, then the two lines below
+.\add_local_shape_build.ps1 -Use                          # package whatever is built and pin it
 ```
 
 The base is copied from the official package rather than assembled: the ROCm tree, the Tensile libraries and the
