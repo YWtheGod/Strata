@@ -167,6 +167,23 @@ class Library(UpdaterCase):
         with self.assertRaisesRegex(updater.UpdateError, "no installed engine matches"):
             lib.find_entry(listing, "0.9.9")
 
+    def test_a_folder_name_two_families_share_is_answered_with_the_family(self):
+        """The Qwen engine and a model shape's engine of one version build to the same folder name: "use the folder name" cannot
+        separate them, so the answer names the family instead (a local build of both on 2026-12-06 hit exactly this)."""
+        def entry(family, folder="0.1.75.37-windows-x86_64-hip-local"):
+            return {"family": family, "folder": folder, "version": "0.1.75.37", "newest": True}
+
+        shared = {"families": [{"family": "qwen", "engines": [entry("qwen")]},
+                               {"family": "shape:q4_lite", "engines": [entry("shape:q4_lite")]}]}
+        with self.assertRaisesRegex(updater.UpdateError, r"--family qwen or --family shape:q4_lite"):
+            lib.find_entry(shared, "0.1.75.37-windows-x86_64-hip-local")
+        self.assertEqual(lib.find_entry(shared, "0.1.75.37-windows-x86_64-hip-local", family="qwen")["family"], "qwen")
+        self.assertEqual(lib.find_entry(shared, "0.1.75.37-windows-x86_64-hip-local", family="shape:q4_lite")["family"], "shape:q4_lite")
+        # inside one family the folder name is the answer, as before
+        one = {"families": [{"family": "qwen", "engines": [entry("qwen"), entry("qwen", "0.1.75.37-windows-x86_64-hip-rdna3")]}]}
+        with self.assertRaisesRegex(updater.UpdateError, "use the folder name"):
+            lib.find_entry(one, "0.1.75.37")
+
     def test_a_path_is_not_a_folder_name(self):
         for bad in ("../x", "a/b", ".rejected", ""):
             with self.assertRaises(updater.UpdateError):

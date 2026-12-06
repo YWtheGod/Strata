@@ -194,6 +194,16 @@ def find_entry(listing: dict, spec: str, family: str | None = None) -> dict:
         have = ", ".join(sorted({e["version"] for e in entries})) or "none"
         raise updater.UpdateError(f"no installed engine matches {spec!r} (installed: {have}); `strata components engines` lists them", 2)
     if len(picks) > 1:
+        # The same folder name can be installed twice: <components>/engine/<name> for the Qwen engine and
+        # <components>/shapes/<shape>/engine/<name> for a model shape's engine build the same "<version>-windows-x86_64-hip-local".
+        # "use the folder name" cannot separate those, so when the families differ the answer is the family.
+        families = []
+        for p in picks:
+            if p["family"] not in families:
+                families.append(p["family"])
+        if len(families) > 1:
+            named = ", ".join(f"{p['family']}/{p['folder']}" for p in picks)
+            raise updater.UpdateError(f"{spec!r} is installed twice ({named}); add --family {' or --family '.join(families)}", 2)
         raise updater.UpdateError(f"{spec!r} matches more than one installed engine ({', '.join(p['folder'] for p in picks)}); use the folder name", 2)
     return picks[0]
 
