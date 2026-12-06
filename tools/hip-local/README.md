@@ -95,11 +95,21 @@ exits 0 and writes no file. Pass it as one quoted argument.
 .\build_activate.ps1 -Shape ''      # the Strata engine only
 .\build_activate.ps1 -From collect  # resume a run whose stage 1 is built and packaged
 .\build_activate.ps1 -From activate # build nothing: pin the packages already installed, then serve
+.\build_activate.ps1 -Control       # and rebuild + activate the local Control (this checkout's terminal/)
 ```
 
 `-From activate` is the way back in after a run that stopped late: it skips the build pass, refuses early
 (before stopping serving) when a package it is supposed to pin is not on disk, and does only the two pins
 and the restart.
+
+`-Control` adds one stage in front of the build pass: `../packaging/package_control_local.py --version
+<official Control base>.<BuildNumber> --install --repo-terminal --force`, then `components\control\active.json`
+-> that folder (the old pointer is copied to `active.json.bak-<stamp>` first). The folder is the official
+payload + this machine's CPython + this checkout's `terminal/`, so the Terminal and the server run the
+working tree — `/NC`, a launcher fix, a server change — instead of the release it was cut from. In front on
+purpose: a Control that will not build costs minutes, not a stopped model. Opt-in, so a pass without the
+switch leaves `strata` on whatever Control it was on, and a rebuild of a folder something is still running
+from is refused before the `--force` delete can half-remove it.
 
 It calls `pgo_full_build.ps1 -Shape q4_lite`, then activates what that pass installed:
 
@@ -271,7 +281,13 @@ tested here: a gfx1101 hipBLASLt tuning table — the shipped packages carry gfx
 
 ## The Control side
 
-These scripts pick the Control component that is in use, they do not build it. A Control component whose
-interpreter is this machine's CPython (clang-built, and its `sitecustomize.py` platform-tag patch kept)
-is built by [../packaging/package_control_local.py](../packaging/package_control_local.py);
+These scripts pick the Control component that is in use; `build_activate.ps1 -Control` is the one that builds
+it too. A Control component whose interpreter is this machine's CPython (clang-built, and its
+`sitecustomize.py` platform-tag patch kept) is built by
+[../packaging/package_control_local.py](../packaging/package_control_local.py);
 it keeps the official payload and its own cp312 `site-packages`, and adds no packages of its own.
+
+The base is the newest installed OFFICIAL Control, decided by `BUNDLE.json` (a local build carries a `local`
+block, an official one does not) — not by the version number, which cannot tell them apart now that official
+Controls carry four parts (`0.1.75.0`) just as local builds do (`0.1.75.37`). Before 12-06 the script looked
+for "at most three parts" and refused to find a base on this machine at all.

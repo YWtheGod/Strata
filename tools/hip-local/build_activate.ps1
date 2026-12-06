@@ -11,6 +11,8 @@ back on the result.
   .\build_activate.ps1 -From activate         # build nothing: pin the packages already installed, then serve
   .\build_activate.ps1 -Shape ''               # the Strata engine only
   .\build_activate.ps1 -Lto                    # stage 2 with ThinLTO (unmeasured)
+  .\build_activate.ps1 -Control                # and: build, install and activate the local Control (this checkout)
+  .\build_activate.ps1 -Control -NoServe -Shape ''   # Control only: no engine built, nothing restarted
 
 What this adds over pgo_full_build.ps1 -Shape q4_lite.  That script builds and deploys both engines, but by design
 it leaves the STRATA engine's pin as it found it ("Nothing is activated by this script"), so the new engine sits in
@@ -21,6 +23,19 @@ and serving restarted on the result:
   q4_lite engine  components\shapes\q4_lite\engine\<version>-...-local      activated by  the shape's pin (-Use)
 
 Both are activated; they are separate pins in separate components, so activating one never undoes the other.
+
+-CONTROL.  With -Control the same pass also rebuilds the Control component: tools/packaging/package_control_local.py
+takes the newest installed OFFICIAL Control as its base, swaps in this machine's CPython, lays THIS CHECKOUT's
+terminal/ (strata.py, strata_control/, strata_cli/, serve/, tools/, setup.py) over the payload and compiles every .pyc,
+so the Terminal and the server run the code in the working tree - the /NC endpoint, a launcher fix, a server change -
+instead of the release.  The version is <official Control base>.<BuildNumber> (today 0.1.75.37 on base 0.1.75.0), and it
+is written by the script, unlike the engines' pin, into components\control\active.json - the one file the Terminal's
+hand-over and the app both read.  The old pointer is copied to active.json.bak-<stamp> first.  This stage runs BEFORE
+the build pass, so a Control that will not build costs a few minutes, not a stopped model; and because serving is
+restarted at the end, the server that comes back up is the new Control's serve/server.py, not the release's.
+
+The Control build needs no GPU and no stopped model.  It is opt-in on purpose: the engines' default path stays exactly
+what it was, and a pass that only rebuilt engines leaves `strata` on whatever Control it was on.
 
 WHAT IT COSTS.  Serving stops at the first collection (one RX 7800 XT, 16 GB: one engine fits) and comes back at
 the end unless -NoServe.  Measured on this machine: the Strata engine's pass alone was 14 minutes (12-04, 0.1.73.37);
@@ -44,6 +59,8 @@ param(
     [switch]$Lto,
     [switch]$IgnoreSourceDrift,
     [switch]$NoServe,                # activate both, do not start serving
+    [switch]$Control,                # also build + install + activate the local Control (this checkout's terminal/)
+    [string]$ControlVersion = '',    # default <official Control base>.<BuildNumber>, e.g. 0.1.75.37
     [switch]$DryRun,
     [string]$EnginePkg = ''          # default: <version in engine/CMakeLists.txt>-windows-x86_64-hip-local
 )
@@ -61,6 +78,12 @@ $EngDir   = Join-Path $StrataRoot 'components\engine'
 $ShapeName = if ($Shape) { $Shape } else { '' }
 $ShapeDir = if ($ShapeName) { Join-Path $StrataRoot "components\shapes\$ShapeName\engine" } else { '' }
 $ShapeState = if ($ShapeName) { Join-Path $StrataRoot "components\shapes\$ShapeName\.updates\state.json" } else { '' }
+# -Control: the local Control is built by tools/packaging/package_control_local.py; these are the paths it needs, and
+# the pointer both the Terminal's hand-over and the app read.
+$ControlScript = Join-Path $RepoRoot 'tools\packaging\package_control_local.py'
+$CtrlActive    = Join-Path $CtrlLib 'active.json'
+$PrevCtrl      = ''
+if (Test-Path $CtrlActive) { try { $PrevCtrl = [string](Get-Content $CtrlActive -Raw | ConvertFrom-Json).folder } catch { $PrevCtrl = '' } }
 # -From activate: the packages are already installed (a run that stopped late), so skip the build pass.
 $fromActivate = ($From -eq 'activate')
 
@@ -111,6 +134,98 @@ function ShapePin {
     if (-not $ShapeState -or -not (Test-Path $ShapeState)) { return '' }
     try { return [string](Get-Content $ShapeState -Raw | ConvertFrom-Json).engine.pinned } catch { return '' }
 }
+function ControlOfficial {
+    # The newest installed OFFICIAL Control: a BUNDLE.json without a `local` block. The version number cannot tell the
+    # two apart - an official Control carries four parts now (0.1.75.0) and so does a local build (0.1.75.37).
+    $dirs = @(Get-ChildItem $CtrlLib -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' })
+    $official = @($dirs | Where-Object {
+        $b = Join-Path $_.FullName 'BUNDLE.json'
+        if (-not (Test-Path $b)) { return $false }
+        try { return -not (Get-Content $b -Raw | ConvertFrom-Json).local } catch { return $false }
+    } | Sort-Object { [version]$_.Name } -Descending)
+    if ($official.Count -eq 0) { return $null }
+    return $official[0]
+}
+function ControlNumber([string]$baseName, [int]$build) {
+    # 0.1.75.0 + build 37 -> 0.1.75.37: the official base's first three numbers and this pass's build number
+    $p = @($baseName.Split('.'))
+    while ($p.Count -lt 3) { $p += '0' }
+    return ('{0}.{1}.{2}.{3}' -f $p[0], $p[1], $p[2], $build)
+}
+function ProcessesUnder([string]$folder) {
+    # '' when nothing runs from this folder, else the executables that do.  Files under a Control folder that a running
+    # process has mapped cannot be deleted - the serve process runs <control>\python\python.exe - so `--force` would
+    # rmtree that folder, half-delete it and take the Control that is in use with it.  Checked before the build starts.
+    $hits = @(Get-Process python, pythonw -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) } catch { $false }
+    })
+    return (@($hits | ForEach-Object { $_.Path }) -join '; ')
+}
+function BuildControl {
+    # tools/packaging/package_control_local.py: the official payload + this machine's CPython + this checkout's terminal/,
+    # then active.json -> the new folder.  Returns the version it activated.
+    if (-not (Test-Path $ControlScript)) { Fail "missing $ControlScript" }
+    if (-not $LocalPython -or -not (Test-Path $LocalPython)) {
+        Fail "no local CPython for the Control build ('$LocalPython') - set STRATA_PY312, or put python on the PATH"
+    }
+    $official = ControlOfficial
+    if (-not $official) { Fail "no installed official Control under $CtrlLib - a local build takes one over as its base" }
+    $cv = if ($ControlVersion) { $ControlVersion } else { ControlNumber $official.Name $BuildNumber }
+    # A rebuild replaces components\control\<cv> outright (--force). If something still runs from that folder the delete
+    # would fail halfway through and take the Control in use with it, so stop here while it is still whole.
+    $target = Join-Path $CtrlLib $cv
+    if (Test-Path $target) {
+        $inUse = ProcessesUnder $target
+        if ($inUse) {
+            Fail ("Control $cv is installed and a process runs from that folder ($inUse); a rebuild would delete it" +
+                  " underneath the running process. Stop it (strata launch --stop, and quit the app's jobs), re-run," +
+                  " or name a different build (-BuildNumber N / -ControlVersion X)")
+        }
+    }
+    $stepLog = Join-Path $Work ("build-activate-{0}-control.log" -f $Stamp)
+    Say ("control        : {0}  (base {1} + this machine's CPython + this checkout's terminal/)" -f $cv, $official.Name)
+    Say ("--- control    : $LocalPython $ControlScript --version $cv --install --repo-terminal --force")
+    & $LocalPython $ControlScript --version $cv --install --repo-terminal --force 2>&1 |
+        Tee-Object -FilePath $stepLog | ForEach-Object { Write-Host "    $_" }
+    $code = $LASTEXITCODE
+    Say "--- control exit $code (step log: $stepLog)"
+    if ($code -ne 0) {
+        Fail "the Control build failed (exit $code) - nothing was switched; the pointer still names $(if ($PrevCtrl) { $PrevCtrl } else { 'the official Control' })"
+    }
+    $ownPy    = Join-Path $target 'python\python.exe'
+    $ownEntry = Join-Path $target 'strata.py'
+    if (-not (Test-Path $ownPy) -or -not (Test-Path $ownEntry)) {
+        Fail "the build reported success but $target has no python\python.exe / strata.py - nothing was switched"
+    }
+    # the folder's own answer, run directly (not through the PATH), before the pointer moves
+    $own = (& $ownPy $ownEntry --version 2>&1) -join "`n"
+    Say "  the build's own answer: $($own.Trim())"
+    if ($own -notmatch [regex]::Escape($cv)) {
+        Fail "$target\strata.py --version does not report $cv - the folder is not whole; nothing was switched"
+    }
+    # switch over: active.json is the one file the Terminal's hand-over and the app both read
+    $activeFile = Join-Path $CtrlLib 'active.json'
+    $before = if (Test-Path $activeFile) { Get-Content $activeFile -Raw } else { '' }
+    if ($before) {
+        $bak = Join-Path $CtrlLib ("active.json.bak-{0}" -f $Stamp)
+        [IO.File]::WriteAllText($bak, $before, (New-Object Text.UTF8Encoding($false)))
+        Say "  pointer saved to $bak"
+    }
+    $pointer = '{"schema_version": 1, "folder": "' + $cv + '", "version": "' + $cv + '"}'
+    [IO.File]::WriteAllText($activeFile, $pointer + "`r`n", (New-Object Text.UTF8Encoding($false)))
+    Say "activating     : components\control\active.json -> $cv"
+    # prove the PATH follows; `strata` hands over only to a NEWER Control, so a newer Terminal legitimately keeps its own
+    $v = (& strata --version 2>&1) -join "`n"
+    if ($v -match [regex]::Escape($cv)) { Say "  strata --version: $($v.Trim())" }
+    else {
+        Say "  strata --version: $($v.Trim())"
+        Say "  WARN: the Terminal on the PATH did not hand over - it switches only to a NEWER Control, so a Terminal newer"
+        Say "        than $cv keeps its own build. The pointer is written and the app reads it; this folder runs directly:"
+        Say "        $ownPy $ownEntry"
+    }
+    return $cv
+}
 function VersionIn {
     $m = [regex]::Match((Get-Content (Join-Path $RepoRoot 'engine\CMakeLists.txt') -Raw),
                         '(?m)^project\(strata VERSION (\d+\.\d+\.\d+(?:\.\d+)?)')
@@ -153,6 +268,11 @@ Say ("q4_lite engine : {0}" -f $(if ($ShapeDir) { $ShapeDir } else { '(not inclu
 Say ("engine in use  : {0}" -f $(if ($PrevEngine) { $PrevEngine } else { '(none pinned: following updates)' }))
 Say ("shape in use   : {0}" -f $(if (-not $ShapeName) { '(not included)' } elseif ($PrevShape) { $PrevShape } else { '(none pinned)' }))
 Say ("serving now    : {0}" -f $(if ($ServingNow) { "$ServingNow ($($running[0].state) at $($running[0].url))" } else { "$(ServingCount) engine process(es), no profile registered" }))
+$CtrlNowText = if (-not $Control) {
+                   if ($PrevCtrl) { "not included (-Control) - $PrevCtrl stays" } else { 'not included (-Control) - the official install stays' }
+               } elseif ($PrevCtrl) { "$PrevCtrl (the active pointer) - rebuilt and replaced" }
+               else { 'no active.json (the official install) - a local build is made and pointed at' }
+Say ("control        : {0}" -f $CtrlNowText)
 
 # ---------- preflight: everything this script will call, before anything is stopped ----------
 foreach ($need in @((Join-Path $PSScriptRoot 'pgo_full_build.ps1'), (Join-Path $PSScriptRoot 'add_local_shape_build.ps1'))) {
@@ -160,6 +280,10 @@ foreach ($need in @((Join-Path $PSScriptRoot 'pgo_full_build.ps1'), (Join-Path $
 }
 if (-not (Get-Command strata -ErrorAction SilentlyContinue)) { Fail "no strata on the PATH" }
 if (-not $ControlDir) { Fail "no Control component found under $CtrlLib" }
+if ($Control) {
+    if (-not (Test-Path $ControlScript)) { Fail "missing $ControlScript (-Control builds the Control with it)" }
+    if (-not (ControlOfficial)) { Fail "no installed official Control under $CtrlLib - a local build takes one over as its base" }
+}
 
 $ServePreset = if ($WantPreset) { $WantPreset } elseif ($ServingNow) { $ServingNow } else { $Preset }
 if (-not $NoServe -and -not (Test-Path (Join-Path $StrataRoot "launch\$ServePreset.json"))) {
@@ -194,6 +318,14 @@ if ($DryRun) {
     if ($ShapeDir) { Say ("shape package on disk  : {0} -> installed: {1}" -f $ShapePkg, (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe"))) }
     Say "would run, in order:"
     $n = 0
+    if ($Control) {
+        $co = ControlOfficial
+        $cvPlan = if ($ControlVersion) { $ControlVersion } elseif ($co) { ControlNumber $co.Name $BuildNumber } else { '(no official base)' }
+        Say ("  {0}. python package_control_local.py --version {1} --install --repo-terminal --force" -f (++$n), $cvPlan)
+        Say ("     builds and installs Control {0} (base {1} + this machine's CPython + this checkout's terminal/), then" -f $cvPlan, $(if ($co) { $co.Name } else { '?' }))
+        Say ("     components\control\active.json -> {0}          <- activates the Control (old pointer kept as active.json.bak-<stamp>)" -f $cvPlan)
+        Say "     (before the build pass, so a Control that will not build costs no stopped model)"
+    }
     if ($fromActivate) {
         Say "  (no build: -From activate uses the packages already installed - a missing one stops the run below)"
         $stopWhen = 'only if something is serving now'
@@ -223,8 +355,19 @@ if ($DryRun) {
     Say "would put back, if you change your mind:"
     Say ("  engine: {0}" -f $(if ($PrevEngine) { "strata components use $PrevEngine --family qwen" } else { "nothing is pinned now - strata components use newest --family qwen (follows updates again)" }))
     if ($ShapeName) { Say ("  shape : pwsh -File add_local_shape_build.ps1 -Shape {0} -Unpin" -f $ShapeName) }
+    if ($Control) { Say ("  control: {0}" -f $(if ($PrevCtrl) { "components\control\active.json -> folder '$PrevCtrl'" } else { "delete components\control\active.json (back to the official install)" })) }
     Say "log            : $Log"
     exit 0
+}
+
+# ---------- 0. the Control (opt-in): build, install, switch the pointer - before anything is stopped ----------
+$CtrlVer = ''
+if ($Control) {
+    $CtrlVer = BuildControl
+} elseif ($PrevCtrl) {
+    Say "control        : left as it is ('$PrevCtrl') - pass -Control to rebuild it from this checkout"
+} else {
+    Say "control        : left as it is (the official install) - pass -Control to build one from this checkout"
 }
 
 # ---------- 1. the build pass: both engines, instrumented then optimized ----------
@@ -322,8 +465,10 @@ PutVersionBack
 Say "================ done"
 Say "Strata engine  : $(if ($From -eq 'shape') { "(unchanged) $(if ($PrevEngine) { $PrevEngine } else { '(none)' })" } else { "$Pkg  (active)" })"
 if ($ShapeDir) { Say ("q4_lite engine : {0}" -f $(if (Test-Path (Join-Path $ShapeDir "$ShapePkg\strata.exe")) { "$(ShapePin)  (active)" } else { '(nothing installed by this run)' })) }
+if ($Control) { Say "Control        : $CtrlVer  (active - built from this checkout's terminal/; serving runs its server.py)" }
 Say "measure it     : pwsh -File $(Join-Path $PSScriptRoot 'bench_ab.ps1')     (same-day, same build)"
 Say "put back       : strata components use $(if ($PrevEngine) { $PrevEngine } else { 'newest' }) --family qwen"
 if ($ShapeDir) { Say "                 pwsh -File $(Join-Path $PSScriptRoot 'add_local_shape_build.ps1') -Shape $ShapeName -Unpin" }
+if ($Control) { Say "                 $(if ($PrevCtrl) { "components\control\active.json -> folder '$PrevCtrl'" } else { 'delete components\control\active.json' })" }
 Say "log            : $Log"
 exit 0
