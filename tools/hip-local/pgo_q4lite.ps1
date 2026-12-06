@@ -162,11 +162,15 @@ Set one up with `strata launch --family qwen --model <the model>, or name an exi
 }
 
 # One arm per program.  A missing profile leaves that arm without a collection, and its program is built without PGO.
+# pgo_merge.ps1 (-ProfileDir <Run>) writes combined.profdata INSIDE that folder, so the file to hand to stage 2 is
+# <Run>\combined.profdata - not one level up, where nothing is written.
+$mainRun = Join-Path $MainProfileDir 'agent-run'
+$soloRun = Join-Path $SoloProfileDir 'agent-run'
 $arms = @(
     [pscustomobject]@{ Name = 'main'; Program = 'strata.exe';         Config = $Config;
-                       Dir = $MainProfileDir; Run = (Join-Path $MainProfileDir 'agent-run'); ProfData = (Join-Path $MainProfileDir 'combined.profdata') },
+                       Dir = $MainProfileDir; Run = $mainRun; ProfData = (Join-Path $mainRun 'combined.profdata') },
     [pscustomobject]@{ Name = 'solo'; Program = 'strata-q4-lite.exe'; Config = $SoloConfig;
-                       Dir = $SoloProfileDir; Run = (Join-Path $SoloProfileDir 'agent-run'); ProfData = (Join-Path $SoloProfileDir 'combined.profdata') }
+                       Dir = $SoloProfileDir; Run = $soloRun; ProfData = (Join-Path $soloRun 'combined.profdata') }
 )
 
 $ctrl = $ControlDir
@@ -293,7 +297,11 @@ if (Want 'merge') {
 }
 if (Want 'shape2') {
     if (-not $IgnoreSourceDrift) {
-        $ref = @($arms | Where-Object { $_.Config -and (Test-Path $_.ProfData) } | ForEach-Object { (Get-Item $_.ProfData).LastWriteTime } | Sort-Object | Select-Object -First 1)
+        # The oldest profile is one DateTime, not a list: @(... | Select-Object -First 1) around a pipeline hands back an
+        # array of one, and every "newer than $ref" test then failed with "cannot compare Object[] with DateTime" - so the
+        # guard never ran (seen on 2026-12-06).
+        $stamps = @($arms | Where-Object { $_.Config -and (Test-Path $_.ProfData) } | ForEach-Object { (Get-Item $_.ProfData).LastWriteTime } | Sort-Object)
+        $ref = if ($stamps.Count) { [datetime]$stamps[0] } else { $null }
         if ($ref) {
             $newer = @(Get-ChildItem (Join-Path $Src 'src\q4lite'), (Join-Path $Src 'src\ling32'), (Join-Path $Src 'include') -Recurse -File `
                          -Include '*.cpp','*.hpp','*.cu','*.cuh','*.h','*.c' -ErrorAction SilentlyContinue |
