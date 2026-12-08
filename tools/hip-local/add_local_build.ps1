@@ -56,7 +56,6 @@ Write-Output "reports       : $(($vtxt -split "`n")[0])"
 
 # A rerun of the same version (the build number is pinned at 37) meets the package already there, and
 # add-build refuses that ("already added ... remove it first").  Clear the slot before asking for it.
-# Nothing may run from the folder while it is deleted - a serving engine holds its files open.
 $pkg    = "$version-windows-x86_64-hip-local"
 $pkgDir = Join-Path $EngLib $pkg
 if (Test-Path $pkgDir) {
@@ -64,10 +63,28 @@ if (Test-Path $pkgDir) {
         Write-Error "engine $pkg is installed and an engine is serving - stop it first (strata launch --stop), then re-run"
         exit 7
     }
+    # `components remove` refuses the ACTIVE engine - "This is the engine in use. Switch to another one
+    # first" - and the pin alone is enough to block it: nothing has to be running (engine_library.py's
+    # _decorate marks active rows undelatable).  Switch the pin to any other installed engine first, and
+    # let add-build move it back to the package it just wrote.  `newest` is not a safe fallback here: on a
+    # rerun the package being replaced IS the newest engine, so `use newest` answers "already" and removes
+    # nothing (measured 12-08).
+    $away = ''
+    try {
+        $rows = (& strata components engines --output json 2>$null | Out-String | ConvertFrom-Json).families |
+                ForEach-Object { $_.engines } | Where-Object { $_.folder -ne $pkg -and $_.fits -and -not $_.active }
+        $off = @($rows | Where-Object { -not $_.local } | Select-Object -First 1)
+        if (-not $off) { $off = @($rows | Select-Object -First 1) }
+        if ($off) { $away = $off[0].folder }
+    } catch { }
+    if ($away) {
+        Write-Output "switching the pin away from $pkg : strata components use $away --family qwen"
+        & strata components use $away --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
+    }
     Write-Output "same version already installed : removing $pkg so this build can take its slot"
     & strata components remove $pkg --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
     if ($LASTEXITCODE -ne 0 -or (Test-Path $pkgDir)) {
-        & strata components use newest --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
+        if (-not $away) { Write-Error "$pkg is the only installed engine, so nothing can hold the pin while it is deleted - install another engine first, then re-run" }
         & strata components remove $pkg --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
     }
     if (Test-Path $pkgDir) {
