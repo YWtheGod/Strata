@@ -318,9 +318,29 @@ if (Want 'install') {
     if (Test-Path (Join-Path $EngDir $Pkg)) {
         $now = ActiveEngine
         if ($now -eq $Pkg) {
-            $back = if ($PrevPin -and $PrevPin -ne $Pkg) { $PrevPin } else { '0.1.70-windows-x86_64-hip-rdna3' }
-            Say "switching away from $Pkg before deleting it: strata components use $back --family qwen"
-            & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
+            # `components remove` refuses the ACTIVE engine, so the pin has to move first.  The old
+            # hard-coded back-out ('0.1.70-windows-x86_64-hip-rdna3') is gone from this machine, and
+            # a back-out that is not installed makes `use` fail, the pin stay, and remove refuse -
+            # measured 12-08.  Pick any other installed engine that fits (an official one first), and
+            # let add-build move the pin back to the package it just wrote.
+            $back = ''
+            try {
+                $rows = (& strata components engines --output json 2>$null | Out-String | ConvertFrom-Json).families |
+                        ForEach-Object { $_.engines } | Where-Object { $_.folder -ne $Pkg -and $_.fits -and -not $_.active }
+                $cands = @($rows | Where-Object { -not $_.local } | Select-Object -First 1)
+                if (-not $cands) { $cands = @($rows | Select-Object -First 1) }
+                if ($PrevPin -and $PrevPin -ne $Pkg) { $cands = @($PrevPin) + $cands }
+                if ($cands) { $back = [string]$cands[0].folder }
+            } catch { }
+            if ($back) {
+                Say "switching away from $Pkg before deleting it: strata components use $back --family qwen"
+                & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
+                if (ActiveEngine -eq $Pkg) {
+                    Fail "the pin did not move off $Pkg (components use $back failed) - remove would refuse the active engine; fix the reason above and re-run -From install"
+                }
+            } else {
+                Fail "$Pkg is the only installed engine, so nothing can hold the pin while it is deleted - install another engine first, then -From install"
+            }
         }
         if ($KeepStage1Package) {
             Say "keeping the stage-1 package $Pkg; the stage-2 build is therefore NOT installed (two packages cannot share a version). Remove it by hand, then -From install."
