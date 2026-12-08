@@ -127,9 +127,14 @@ Say "host tuning    : -march=znver4 -mtune=znver4 -O3 -DNDEBUG -funroll-loops; g
 
 # ---------- which engine is in use now, so the pin can be put back ----------
 function ActiveEngine {
+    # The FIRST family only (Qwen): `components engines` also lists the shape engines (shapes/q4_lite),
+    # and their pin is a different file with a different value.  Taking the first active row across
+    # ALL families made this read the shape pin after a successful switch of the regular engine and
+    # report "the pin did not move" (measured 12-08: use 0.1.72-rdna3 ok, status switched, yet this
+    # function still answered 0.1.75.37 because the shape family's active row is that same folder).
     try {
         $j = & strata components engines --output json 2>$null | Out-String | ConvertFrom-Json
-        $act = $j.families | ForEach-Object { $_.engines } | Where-Object { $_.active } | Select-Object -First 1
+        $act = @($j.families)[0].engines | Where-Object { $_.active } | Select-Object -First 1
         if ($act) { return $act.folder }
     } catch { }
     return ''
