@@ -1,7 +1,7 @@
 <#
 pgo_q4lite.ps1 -- one pass of the profile-guided build of the q4_lite shape engine (Qwen4-35B-A3B), end to end.
 
-  .\pgo_q4lite.ps1                        # the whole thing, build number .37, both programs
+  .\pgo_q4lite.ps1                        # the whole thing, build number .38 (pinned), both programs
   .\pgo_q4lite.ps1 -BuildNumber 38        # next arm
   .\pgo_q4lite.ps1 -From collect          # resume: stage 1 is built and packaged
   .\pgo_q4lite.ps1 -DryRun                # preflight and the plan only: builds nothing, stops nothing
@@ -57,7 +57,7 @@ folder) + activate (pinned, and serving restarted with -RestartServe).  The only
 measurement: the optimization only pays off after you have checked it on your own prompts.
 #>
 param(
-    [int]$BuildNumber = 37,
+    [int]$BuildNumber = 38,
     [string]$Config = '',        # strata.exe: the launch profile of a q4_lite model that starts the entrypoint
     [string]$SoloConfig = '',    # strata-q4-lite.exe: the launch profile that names the program
     [string]$PromptFile = '',    # the collection is ONE request whose prompt is this whole file

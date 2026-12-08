@@ -1,7 +1,7 @@
 <#
 pgo_full_build.ps1 -- one pass of the profile-guided engine build, end to end, on this machine.
 
-  .\pgo_full_build.ps1                        # the whole thing, build number .37
+  .\pgo_full_build.ps1                        # the whole thing, build number .38 (pinned)
   .\pgo_full_build.ps1 -BuildNumber 38        # next arm
   .\pgo_full_build.ps1 -From collect          # resume: stage 1 is already built and packaged
   .\pgo_full_build.ps1 -Lto                   # stage 2 with ThinLTO on top of the profile (unmeasured)
@@ -32,7 +32,7 @@ Hardware targeting is fixed by the build scripts: -march=znver4 -mtune=znver4 -O
 gfx1101 only, STRATA_NATIVE_EXPERTS=ON, STRATA_PORTABLE=OFF.
 #>
 param(
-    [int]$BuildNumber = 37,
+    [int]$BuildNumber = 38,
     [string]$Config = '',
     [string]$PromptFile = '',        # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
