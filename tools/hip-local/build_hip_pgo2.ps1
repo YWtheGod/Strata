@@ -131,14 +131,18 @@ $extra = @(Get-ChildItem $ProfileDir -Filter '*.profraw' -ErrorAction SilentlyCo
 Write-Output "profraw written by the stage-2 binary   : $($extra.Count) (expected 0)"
 Remove-Item $mark -Force -ErrorAction SilentlyContinue
 
-foreach ($a in [ordered]@{
-    baseline = (Join-Path $Work 'build-hip/strata.exe')
-    perf2    = (Join-Path $Work 'build-hip-perf2/strata.exe')
-    pgo1     = (Join-Path $Work 'build-hip-pgo1/strata.exe')
-    pgo2     = $exe
-}) {
-    if (Test-Path $a.Value) {
-        Get-Item $a.Value | ForEach-Object { ("  {0,-9} {1,12:N0} bytes  built {2}" -f $a.Key, $_.Length, $_.LastWriteTime.ToString('MM-dd HH:mm')) }
+# An array of hashtables, not a foreach over an ordered dictionary: foreach over an OrderedDictionary
+# yields the dictionary ITSELF once (PowerShell does not unwrap its entries the way it does a Hashtable's),
+# so $a.Key/$a.Value come out empty and Test-Path($null) throws a terminating parameter-binding error that
+# kills the table before a line of it is printed - measured 12-08 on pwsh 7 and 5.1 alike.
+foreach ($a in @(
+    @{ Key = 'baseline'; Path = (Join-Path $Work 'build-hip/strata.exe') }
+    @{ Key = 'perf2';    Path = (Join-Path $Work 'build-hip-perf2/strata.exe') }
+    @{ Key = 'pgo1';     Path = (Join-Path $Work 'build-hip-pgo1/strata.exe') }
+    @{ Key = 'pgo2';     Path = $exe }
+)) {
+    if (Test-Path $a.Path) {
+        Get-Item $a.Path | ForEach-Object { ("  {0,-9} {1,12:N0} bytes  built {2}" -f $a.Key, $_.Length, $_.LastWriteTime.ToString('MM-dd HH:mm')) }
     }
 }
 Write-Output ""
