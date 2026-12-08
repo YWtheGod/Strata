@@ -25,15 +25,27 @@ and serving restarted on the result:
 Both are activated; they are separate pins in separate components, so activating one never undoes the other.
 
 -CONTROL.  With -Control the same pass also rebuilds the Control component: tools/packaging/package_control_local.py
-takes the newest installed OFFICIAL Control as its base, swaps in this machine's CPython, lays THIS CHECKOUT's
-terminal/ (strata.py, strata_control/, strata_cli/, serve/, tools/, setup.py) over the payload and compiles every .pyc,
-so the Terminal and the server run the code in the working tree - the /NC endpoint, a launcher fix, a server change -
-instead of the release.  The version is <official Control base>.<BuildNumber> (today 0.1.76.37 on base 0.1.76), and it
-is written by the script, unlike the engines' pin, into components\control\active.json - the one file the Terminal's
-hand-over and the app both read.  The build number (the fourth digit) is pinned at 37 for every pass, so a rerun of
-the same source keeps the same version instead of inventing a new one.  The old pointer is copied to active.json.bak-<stamp> first.  This stage runs BEFORE
-the build pass, so a Control that will not build costs a few minutes, not a stopped model; and because serving is
-restarted at the end, the server that comes back up is the new Control's serve/server.py, not the release's.
+takes the OFFICIAL Control this source expects - docs/data/release.json's control_version - as its base, swaps in this
+machine's CPython, lays THIS CHECKOUT's terminal/ (strata.py, strata_control/, strata_cli/, serve/, tools/, setup.py)
+over the payload and compiles every .pyc, so the Terminal and the server run the code in the working tree - the /NC
+endpoint, a launcher fix, a server change - instead of the release.  The version is <base>.<BuildNumber> (today
+0.1.77.37 on base 0.1.77), and it is written by the script, unlike the engines' pin, into components\control\active.json
+- the one file the Terminal's hand-over and the app both read.  The build number (the fourth digit) is pinned at 37 for
+every pass, so a rerun of the same source keeps the same version instead of inventing a new one.  The old pointer is
+copied to active.json.bak-<stamp> first.  This stage runs BEFORE the build pass, so a Control that will not build costs
+a few minutes, not a stopped model; and because serving is restarted at the end, the server that comes back up is the
+new Control's serve/server.py, not the release's.
+
+THE BASE.  The expected Control is not necessarily installed - the feed's zip has to be downloaded by hand otherwise.
+When components\control\<expected> is missing, the pass extracts it from this repo instead: the application layer
+(terminal/) is checked out of the release tag release.json names (the exact code the official was cut from), the
+interpreter and the wheels come from the newest installed official Control, and the tag's wheel lock is verified to
+hash to what that component's BUNDLE.json records before a single file of the target is written - 0.1.76 and 0.1.77
+share one lock (sha256 a48740d9...), so the wheels are provably the ones the release was built with.  The extracted
+folder is official-shaped (no `local` block in BUNDLE.json, an `extracted` block records where every part came from)
+and verified by running its own strata.py --version, so the base rules accept it and a later pass reuses it without
+extracting again.  When extraction is not possible (no tag, no git, lock mismatch) the pass falls back to the newest
+installed official and says so.
 
 The Control build needs no GPU and no stopped model.  It is opt-in on purpose: the engines' default path stays exactly
 what it was, and a pass that only rebuilt engines leaves `strata` on whatever Control it was on.
@@ -157,6 +169,222 @@ function ControlNumber([string]$baseName, [int]$build) {
     while ($p.Count -lt 3) { $p += '0' }
     return ('{0}.{1}.{2}.{3}' -f $p[0], $p[1], $p[2], $build)
 }
+function IsOfficialControlFolder([string]$path) {
+    # A Control folder the base rules may take over: a BUNDLE.json with no `local` block.  The version number cannot
+    # tell the two apart - an official Control carries four parts now (0.1.75.0) and so does a local build
+    # (0.1.75.37) - so the marker is the record itself, the same rule ControlOfficial() above and package_control_local.py's
+    # newest_official() use.  An extracted base (ExtractControlFromTag below) carries no `local` block on purpose, so this
+    # accepts it and a later pass reuses it instead of extracting again.
+    $b = Join-Path $path 'BUNDLE.json'
+    if (-not (Test-Path $b)) { return $false }
+    try { return -not (Get-Content $b -Raw | ConvertFrom-Json).local } catch { return $false }
+}
+function ControlWanted {
+    # The Control component this source tree's release stamp names: docs/data/release.json's control_version (0.1.77 for
+    # the v0.2.29 merge), the tag that release was cut from, and the product version its strata.py reports.  $null when
+    # the file is missing or unreadable - then there is nothing to want and the base stays the newest installed official.
+    $rj = Join-Path $RepoRoot 'docs\data\release.json'
+    if (-not (Test-Path $rj)) { return $null }
+    try {
+        $j = Get-Content $rj -Raw | ConvertFrom-Json
+        if (-not $j.control_version) { return $null }
+        return @{ version = [string]$j.control_version; tag = [string]$j.tag; product = [string]$j.product_version }
+    } catch { return $null }
+}
+function ResolveControlBase {
+    # Which official Control the local build takes over, and how it gets there.  Decides only - it writes nothing
+    # (ExtractControlFromTag does the work; BuildControl calls it on 'extract').
+    #   installed  components\control\<wanted> is already an official folder (the feed's zip, or an extraction by an
+    #              earlier pass): use it, no work needed
+    #   extract    the wanted version is not installed, but this repo resolves the release tag release.json names: the
+    #              application layer can come out of the tag, interpreter and wheels out of the newest installed
+    #              official - sound only while the wheel lock matches (ExtractControlFromTag checks before writing)
+    #   fallback   neither: the newest installed official, older than the source expects (BuildControl warns)
+    $official = ControlOfficial
+    $want = ControlWanted
+    if (-not $want) {
+        return @{ Action = 'fallback'; Base = $official; Want = ''; Tag = ''; Commit = ''; Product = ''
+                   Reason = 'docs/data/release.json names no control_version' }
+    }
+    $folder = Join-Path $CtrlLib $want.version
+    if (IsOfficialControlFolder $folder) {
+        return @{ Action = 'installed'; Base = (Get-Item $folder); Want = $want.version; Tag = ''; Commit = ''; Product = ''
+                   Reason = "official $($want.version) is installed" }
+    }
+    if (-not $official) {
+        return @{ Action = 'none'; Base = $null; Want = $want.version; Tag = ''; Commit = ''; Product = ''
+                   Reason = "no installed official Control under $CtrlLib" }
+    }
+    $tag = $want.tag
+    $commit = ''
+    if ($tag) {
+        $commit = @(& git rev-parse --verify --quiet "$tag^{commit}" 2>$null)[0]
+        if (-not $commit) {
+            Say "base           : tag $tag is not in this repo yet - one targeted fetch to try"
+            & git fetch --no-tags origin "refs/tags/${tag}:refs/tags/$tag" 2>$null | Out-Null
+            $commit = @(& git rev-parse --verify --quiet "$tag^{commit}" 2>$null)[0]
+        }
+        if ($commit) {
+            return @{ Action = 'extract'; Base = $official; Want = $want.version; Tag = $tag
+                       Commit = "$commit".Trim(); Product = $want.product
+                       Reason = "official $($want.version) is not installed; the release tag $tag resolves here" }
+        }
+    }
+    return @{ Action = 'fallback'; Base = $official; Want = $want.version; Tag = $tag; Commit = ''; Product = $want.product
+               Reason = "official $($want.version) is not installed and tag '$tag' does not resolve in this repo" }
+}
+function ExtractControlFromTag {
+    # Build components\control\<ver> from this repo's release tag: the application layer (terminal/) is checked out of
+    # the tag - the exact code the official <ver> was cut from - and the interpreter and the wheels come from the newest
+    # installed official Control ($WheelBase).  Reusing those is sound only while the wheel lock of the tag hashes to
+    # what $WheelBase's BUNDLE.json records (0.1.76 and 0.1.77 share one lock); the check runs before a single file of
+    # the target is written.  The result is official-shaped: no `local` block in BUNDLE.json (so the base rules accept
+    # it), an `extracted` block records where every part came from, and the folder's own strata.py --version is run
+    # before it is kept.  Returns the folder, or $null when any step is unsound - on those paths the target is removed
+    # again, so nothing is left half-built and the caller falls back to the installed official.
+    param([string]$Tag, [string]$Ver, [System.IO.DirectoryInfo]$WheelBase, [string]$Commit, [string]$Product)
+    $target = Join-Path $CtrlLib $Ver
+    $inUse = ProcessesUnder $target
+    if ($inUse) {
+        Fail ("Control $Ver exists and a process runs from that folder ($inUse); extraction would delete it" +
+              " underneath the running process. Stop it (strata launch --stop, and quit the app's jobs), re-run," +
+              " or name a different version (-ControlVersion X)")
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Say "extract        : git is not on the PATH - cannot extract $Ver from $Tag"
+        return $null
+    }
+    if (-not (Test-Path $Work)) { New-Item -ItemType Directory -Path $Work -Force | Out-Null }
+    # 1. the tag's files in a scratch worktree.  The lock first, with conversion off: the sha256 BUNDLE.json records
+    #    is the blob's (LF), and a converting checkout (core.autocrlf=true on this machine) would hash CRLF instead
+    #    and fail a gate that is really about the wheels.
+    $tmp = Join-Path $Work ("control-extract-{0}" -f $Stamp)
+    & git worktree remove --force $tmp *> $null
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    & git worktree add --detach --no-checkout $tmp $Tag *> $null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) {
+        Say "extract        : git worktree add --no-checkout $Tag failed (exit $LASTEXITCODE)"
+        return $null
+    }
+    $lockRel = 'tools/packaging/locks/runtime-windows-x86_64-cp312.txt'
+    & git -c core.autocrlf=false -C $tmp checkout HEAD -- $lockRel *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Say "extract        : cannot check out $lockRel from $Tag (exit $LASTEXITCODE)"
+        & git worktree remove --force $tmp *> $null
+        return $null
+    }
+    # 2. the wheels gate: the tag's lock must hash to what the wheels base records, or the installed wheels are not
+    #    the ones this version was built with and reusing them would be a guess.
+    $lockFile = Join-Path $tmp ($lockRel -replace '/', '\')
+    $lockSha = (Get-FileHash $lockFile -Algorithm SHA256).Hash.ToLower()
+    $baseBundle = $null
+    try { $baseBundle = Get-Content (Join-Path $WheelBase.FullName 'BUNDLE.json') -Raw | ConvertFrom-Json } catch { }
+    $recordedSha = if ($baseBundle -and $baseBundle.lock -and $baseBundle.lock.sha256) { ([string]$baseBundle.lock.sha256).ToLower() } else { '' }
+    if (-not $recordedSha -or $lockSha -ne $recordedSha) {
+        Say ("extract        : the wheel lock of $Tag hashes to {0}, {1} records {2} - the installed wheels are" -f $lockSha.Substring(0, 16), $WheelBase.Name, $(if ($recordedSha) { $recordedSha.Substring(0, 16) } else { 'no lock' }))
+        Say "                 not the ones $Ver was built with; reusing them would be a guess. Falling back to the"
+        Say "                 newest installed official - download the $Ver zip from the feed for a true base."
+        & git worktree remove --force $tmp *> $null
+        return $null
+    }
+    Say ("extract        : wheel lock verified - $Tag and {0} share lock {1}" -f $WheelBase.Name, $lockSha.Substring(0, 16))
+    # 3. the application layer, out of the tag (default conversion: the CRLF form this machine's own checkout uses)
+    & git -C $tmp checkout HEAD -- terminal/ *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Say "extract        : cannot check out terminal/ from $Tag (exit $LASTEXITCODE)"
+        & git worktree remove --force $tmp *> $null
+        return $null
+    }
+    # 4. the target: the installed official copied whole - interpreter, wheels, data, and the folders terminal/ has no
+    #    counterpart for (docs, metal, third_party, python) - then the tag's terminal/ over it, replace-only: a file
+    #    is taken when the payload already carries one, exactly the rule package_control_local.py's --repo-terminal
+    #    overlay uses.  (Between 7f7dda380 and v0.2.29 the tag deletes nothing under terminal/, so replace-only is
+    #    faithful for this pair; step 5 covers deletions a later merge may carry.)
+    if (Test-Path $target) {
+        Get-ChildItem $target -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Attributes = 'Normal' } catch { } }
+        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $target) {
+            Say "extract        : cannot clear the existing $target - it is in use or locked; nothing was extracted"
+            & git worktree remove --force $tmp *> $null
+            return $null
+        }
+    }
+    Copy-Item $WheelBase.FullName $target -Recurse
+    $srcTerm = Join-Path $tmp 'terminal'
+    $replaced = 0; $noCounterpart = 0
+    Get-ChildItem $srcTerm -Recurse -File -Force | ForEach-Object {
+        $rel = $_.FullName.Substring($srcTerm.Length + 1)
+        $parts = $rel -split '\\'
+        if ($parts -contains '__pycache__' -or $parts -contains '.pytest_cache' -or $parts -contains '.venv' -or $parts -contains 'fixtures') { return }
+        if ($parts[0] -eq 'tests') { return }
+        if ($_.Name -like 'test_*' -or $_.Name -eq '.DS_Store' -or $_.Extension -eq '.pyc' -or $_.Extension -eq '.dmp') { return }
+        $dstFile = Join-Path $target $rel
+        if (Test-Path $dstFile) { Copy-Item $_.FullName $dstFile -Force; $replaced++ } else { $noCounterpart++ }
+    }
+    # 5. files the tag removed since the wheels base was cut: replace-only alone would leave them stale in the
+    #    extracted base.  Only when the base's COMMIT is an ancestor of the tag - otherwise the diff is not about
+    #    this lineage and its deletions are not trustworthy.
+    $removed = 0
+    $baseCommit = ''
+    $commitFile = Join-Path $WheelBase.FullName 'COMMIT'
+    if (Test-Path $commitFile) { $baseCommit = (Get-Content $commitFile -Raw).Trim() }
+    if ($baseCommit -and $Commit) {
+        & git merge-base --is-ancestor $baseCommit $Tag *> $null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($p in @(& git diff --diff-filter=DR --name-only "$baseCommit..$Tag" -- terminal/ 2>$null)) {
+                if (-not $p) { continue }
+                $old = Join-Path $target ($p -replace '^terminal/', '' -replace '/', '\')
+                if (Test-Path $old) { Remove-Item $old -Force; $removed++ }
+            }
+        } else {
+            Say "extract        : note - the wheels base's COMMIT ($($baseCommit.Substring(0, [Math]::Min(9, $baseCommit.Length)))) is not an ancestor of $Tag; skipped the deletion sweep"
+        }
+    }
+    # 6. bytecode: the official component's app .pyc was compiled from the older sources this pass just replaced.
+    #    Drop the app-side __pycache__ (python/ keeps its stdlib bytecode, which is untouched); the first run
+    #    recompiles, and package_control_local.py compiles the whole thing anyway.
+    $pycDropped = 0
+    Get-ChildItem $target -Recurse -Directory -Force -Filter '__pycache__' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notlike "*\python\*" } | ForEach-Object {
+            $pycDropped += @(Get-ChildItem $_.FullName -File -Force -ErrorAction SilentlyContinue).Count
+            Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    # 7. identity: VERSION is what the hand-over and the app compare; COMMIT names the code; BUNDLE.json keeps the
+    #    wheels base's lock and installer records (the lock is the verified one) with the version restamped and an
+    #    `extracted` block.  No `local` block on purpose: this is an official-shaped base and the base rules - here
+    #    and in package_control_local.py - must accept it as one.
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText((Join-Path $target 'VERSION'), $Ver + "`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $target 'COMMIT'), $Commit + "`n", $utf8)
+    $baseBundle.version = $Ver
+    $baseBundle | Add-Member -NotePropertyName extracted -NotePropertyValue ([ordered]@{
+        ref          = $Tag
+        commit       = $Commit
+        product      = $Product
+        extracted_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+        extracted_by = 'tools/hip-local/build_activate.ps1 (ExtractControlFromTag)'
+        application  = "terminal/ checked out of the release tag $Tag - the code the official $Ver was cut from"
+        interpreter  = "python/ from the installed official $($WheelBase.Name)"
+        wheels       = "python/Lib/site-packages from the installed official $($WheelBase.Name); its wheel lock (sha256 $lockSha) is the one this tag's lock hashes to"
+        note         = 'not the feed zip: assembled from this repo, runnable as-is; no `local` block by design so the base rules accept it'
+    }) -Force
+    [IO.File]::WriteAllText((Join-Path $target 'BUNDLE.json'), ($baseBundle | ConvertTo-Json -Depth 20) + "`n", $utf8)
+    # 8. prove it runs before anything depends on it: the extracted folder's own interpreter and entry point
+    $ownPy = Join-Path $target 'python\python.exe'
+    $own = ''
+    Push-Location $target
+    try { $own = (& $ownPy 'strata.py' --version 2>&1) -join "`n" } finally { Pop-Location }
+    Say "  the extraction's own answer: $($own.Trim())"
+    $bad = (-not $own) -or ($own -notmatch [regex]::Escape($Ver)) -or ($Product -and ($own -notmatch [regex]::Escape($Product)))
+    & git worktree remove --force $tmp *> $null
+    if ($bad) {
+        Say "extract        : the extracted folder does not report $Ver - removing it; nothing was switched"
+        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    Say ("extract        : {0} ready - {1} application files replaced from {2}, {3} left official with no counterpart, {4} stale file(s) removed by the tag, {5} stale pyc dropped" -f $Ver, $replaced, $Tag, $noCounterpart, $removed, $pycDropped)
+    return (Get-Item $target)
+}
 function ProcessesUnder([string]$folder) {
     # '' when nothing runs from this folder, else the executables that do.  Files under a Control folder that a running
     # process has mapped cannot be deleted - the serve process runs <control>\python\python.exe - so `--force` would
@@ -173,9 +401,25 @@ function BuildControl {
     if (-not $LocalPython -or -not (Test-Path $LocalPython)) {
         Fail "no local CPython for the Control build ('$LocalPython') - set STRATA_PY312, or put python on the PATH"
     }
-    $official = ControlOfficial
-    if (-not $official) { Fail "no installed official Control under $CtrlLib - a local build takes one over as its base" }
-    $cv = if ($ControlVersion) { $ControlVersion } else { ControlNumber $official.Name $BuildNumber }
+    # The base is the official Control this source expects (docs/data/release.json), not necessarily the newest
+    # installed one: when it is missing, its application layer comes out of this repo's release tag and its
+    # interpreter and wheels out of the newest installed official (the wheel lock is verified equal first - see
+    # ExtractControlFromTag).  The chosen base is passed explicitly, so a newer official that this source does not
+    # expect can never be taken over by mistake.
+    $plan = ResolveControlBase
+    if (-not $plan.Base) { Fail "no installed official Control under $CtrlLib - a local build takes one over as its base" }
+    $base = $plan.Base
+    if ($plan.Action -eq 'extract') {
+        Say ("control base   : {0} is not installed - extracting it from tag {1} (application layer from the tag, interpreter and wheels from {2})" -f $plan.Want, $plan.Tag, $base.Name)
+        $extracted = ExtractControlFromTag -Tag $plan.Tag -Ver $plan.Want -WheelBase $base -Commit $plan.Commit -Product $plan.Product
+        if ($extracted) { $base = $extracted }
+        else { Say ("control base   : extraction did not produce a verified {0} - falling back to the installed {1}" -f $plan.Want, $base.Name) }
+    } elseif ($plan.Action -eq 'fallback' -and $plan.Want -and $plan.Want -ne $base.Name) {
+        Say ("WARN             : control base - {0}" -f $plan.Reason)
+        Say "                       the local build takes over $base; where the tag's files have no counterpart the payload stays older than the source expects."
+        Say "                       Download the $($plan.Want) zip from the feed (tools/packaging/UPDATES.md) for a true base, or fetch the tag and re-run."
+    }
+    $cv = if ($ControlVersion) { $ControlVersion } else { ControlNumber $base.Name $BuildNumber }
     # A rebuild replaces components\control\<cv> outright (--force). If something still runs from that folder the delete
     # would fail halfway through and take the Control in use with it, so stop here while it is still whole.
     $target = Join-Path $CtrlLib $cv
@@ -188,9 +432,9 @@ function BuildControl {
         }
     }
     $stepLog = Join-Path $Work ("build-activate-{0}-control.log" -f $Stamp)
-    Say ("control        : {0}  (base {1} + this machine's CPython + this checkout's terminal/)" -f $cv, $official.Name)
-    Say ("--- control    : $LocalPython $ControlScript --version $cv --install --repo-terminal --force")
-    & $LocalPython $ControlScript --version $cv --install --repo-terminal --force 2>&1 |
+    Say ("control        : {0}  (base {1} + this machine's CPython + this checkout's terminal/)" -f $cv, $base.Name)
+    Say ("--- control    : $LocalPython $ControlScript --version $cv --base $($base.FullName) --install --repo-terminal --force")
+    & $LocalPython $ControlScript --version $cv --base $base.FullName --install --repo-terminal --force 2>&1 |
         Tee-Object -FilePath $stepLog | ForEach-Object { Write-Host "    $_" }
     $code = $LASTEXITCODE
     Say "--- control exit $code (step log: $stepLog)"
@@ -323,10 +567,31 @@ if ($DryRun) {
     Say "would run, in order:"
     $n = 0
     if ($Control) {
-        $co = ControlOfficial
-        $cvPlan = if ($ControlVersion) { $ControlVersion } elseif ($co) { ControlNumber $co.Name $BuildNumber } else { '(no official base)' }
-        Say ("  {0}. python package_control_local.py --version {1} --install --repo-terminal --force" -f (++$n), $cvPlan)
-        Say ("     builds and installs Control {0} (base {1} + this machine's CPython + this checkout's terminal/), then" -f $cvPlan, $(if ($co) { $co.Name } else { '?' }))
+        $plan = ResolveControlBase
+        # On 'extract' the version this pass builds is the extracted base's, not the wheels base's: BuildControl
+        # extracts first, then computes ControlNumber from the extracted folder - the dry run has to say the same.
+        if ($plan.Action -eq 'extract') {
+            $cvPlan = if ($ControlVersion) { $ControlVersion } else { ControlNumber $plan.Want $BuildNumber }
+            $basePlan = "$($plan.Want) (extracted from tag $($plan.Tag) at run time)"
+        } else {
+            $cvPlan = if ($ControlVersion) { $ControlVersion } elseif ($plan.Base) { ControlNumber $plan.Base.Name $BuildNumber } else { '(no official base)' }
+            $basePlan = if ($plan.Base) { $plan.Base.Name } else { '?' }
+        }
+        Say ("  {0}. python package_control_local.py --version {1} --base {2} --install --repo-terminal --force" -f (++$n), $cvPlan, $basePlan)
+        switch ($plan.Action) {
+            'installed' {
+                Say ("     base: official {0} is installed ({1})" -f $plan.Want, $plan.Reason)
+            }
+            'extract' {
+                Say ("     base: {0} is not installed - extracting it from tag {1}: application layer from the tag, interpreter and wheels from {2}" -f $plan.Want, $plan.Tag, $plan.Base.Name)
+                Say "     (the wheel lock is verified equal before anything is written; the extracted folder is reused by later passes)"
+            }
+            default {
+                Say ("     WARN base: {0}" -f $plan.Reason)
+                Say "     falling back to the newest installed official - the local build's payload stays older than the source expects"
+            }
+        }
+        Say ("     builds and installs Control {0}, then" -f $cvPlan)
         Say ("     components\control\active.json -> {0}          <- activates the Control (old pointer kept as active.json.bak-<stamp>)" -f $cvPlan)
         Say "     (before the build pass, so a Control that will not build costs no stopped model)"
     }
