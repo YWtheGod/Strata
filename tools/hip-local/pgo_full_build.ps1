@@ -1,7 +1,7 @@
 <#
 pgo_full_build.ps1 -- one pass of the profile-guided engine build, end to end, on this machine.
 
-  .\pgo_full_build.ps1                        # the whole thing, build number .38 (pinned)
+  .\pgo_full_build.ps1                        # the whole thing, build number .37 (pinned)
   .\pgo_full_build.ps1 -BuildNumber 38        # next arm
   .\pgo_full_build.ps1 -From collect          # resume: stage 1 is already built and packaged
   .\pgo_full_build.ps1 -Lto                   # stage 2 with ThinLTO on top of the profile (unmeasured)
@@ -32,7 +32,7 @@ Hardware targeting is fixed by the build scripts: -march=znver4 -mtune=znver4 -O
 gfx1101 only, STRATA_NATIVE_EXPERTS=ON, STRATA_PORTABLE=OFF.
 #>
 param(
-    [int]$BuildNumber = 38,
+    [int]$BuildNumber = 37,
     [string]$Config = '',
     [string]$PromptFile = '',        # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
@@ -53,6 +53,10 @@ param(
     [string]$ShapeSoloConfig = ''     # strata-q4-lite.exe: the launch profile that names the program (qw4b here)
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
+# The Strata engine is built flash_next (STRATA_GEOMETRY unset), so ITS collection profile must be a flash_next
+# one ($RunCfg, qw38 here): a q4_lite-geometry profile (qw4u) names a model the flash_next engine refuses at
+# load (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).  The q4_lite engine collects with
+# qw4u in pgo_q4lite.ps1, which auto-selects that profile - the two engines never share a collection profile.
 if (-not $Config) { $Config = $RunCfg }
 $Preset = [System.IO.Path]::GetFileNameWithoutExtension($Config)
 
@@ -67,6 +71,20 @@ $Log   = Join-Path $Root "pgo-full-$Stamp.log"
 # which makes every "$code -ne 0" check true and aborts a run that actually succeeded.
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
 function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
+
+# The collection profile must match the engine this pass builds: the Strata engine is flash_next geometry, so a
+# q4_lite-geometry profile (qw4u, arch qwen4exp_q4_lite) names a model the flash_next engine refuses at load
+# (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).  Caught here, before the 40-minute
+# stage 1, not in the middle of the collection.  The q4_lite engine collects with qw4u in pgo_q4lite.ps1, which
+# selects that profile itself - the two engines never share a collection profile.
+if ($Config -and (Test-Path $Config)) {
+    try {
+        $cfgArch = [string](Get-Content $Config -Raw | ConvertFrom-Json).arch
+        if ($cfgArch -like 'qwen4exp_q4*') {
+            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (qw38); the q4_lite engine collects with qw4u (pgo_q4lite.ps1 selects it itself)"
+        }
+    } catch { }
+}
 
 # ---------- the collection load: ONE request with the whole test_novel.md, 2000 new tokens ----------
 # One long document is a better sample than four short stories: it covers a long prefill and a long decode,
