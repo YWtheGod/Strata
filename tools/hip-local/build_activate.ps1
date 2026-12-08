@@ -117,9 +117,12 @@ function Json1 {
     try { return ($first | ConvertFrom-Json) } catch { return $null }
 }
 function ActiveEngine {
+    # The FIRST family only (Qwen), as in pgo_full_build.ps1: `components engines` also lists the shape
+    # engines (shapes/q4_lite), whose active row is a different pin in a different file.  Reading the
+    # first active row across ALL families reports the shape pin where the Qwen pin was expected.
     $j = Json1 'components' 'engines' '--output' 'json'
     if ($j) {
-        $act = $j.families | ForEach-Object { $_.engines } | Where-Object { $_.active } | Select-Object -First 1
+        $act = @($j.families)[0].engines | Where-Object { $_.active } | Select-Object -First 1
         if ($act) { return [string]$act.folder }
     }
     return ''
