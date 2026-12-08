@@ -2,10 +2,12 @@
 # fixed prompt ids, fixed --max-new, one fresh engine process.  Methodology follows
 # docs/COMMUNITY_BENCHMARKS.md / the AMD cells: serial cells, never two at once.
 #   .\bench_ab.ps1 -Exe <path>\strata.exe -Label baseline
+#   .\bench_ab.ps1 -Exe <shape package>\strata-q4-lite.exe -Label solo -Config <qw4b.json>   # a q4_lite cell: its own model's args
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][string]$Label,
     [int]$MaxNew = 256,
+    [string]$Config = '',        # the launch profile whose engine args this cell runs with; '' = the running service's (qw38 here).  A q4_lite cell passes qw4u.json (strata.exe) or qw4b.json (strata-q4-lite.exe)
     [switch]$DryRun
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
@@ -17,11 +19,16 @@ $env:PATH = "$ROCM/bin;$ROCM/lib/llvm/bin;$env:PATH"
 
 $B    = (Join-Path $Work 'bench')
 
-# Same engine arguments as the running service, read straight from the launch profile
-# Named $genArgs, not $args: $args is a PowerShell automatic variable.
+# The engine arguments this cell runs with: the launch profile's "args" (-Config, else the running service's
+# $RunCfg).  Named $genArgs, not $args: $args is a PowerShell automatic variable.
+$cfg = if ($Config) { $Config } else { $RunCfg }
+$srcArgs = @()
+if (Test-Path $cfg) {
+    try { $srcArgs = @((Get-Content $cfg -Raw | ConvertFrom-Json).args) } catch { Write-Warning "bench_ab: cannot read $cfg ($_)" }
+}
 $genArgs = @()
 $skip = $false
-foreach ($a in $RunArgs) {
+foreach ($a in $srcArgs) {
     if ($skip) { $skip = $false; continue }
     if ($a -eq '--vision') { $skip = $true; continue }   # a one-shot generate never calls the vision subprocess
     if ($a -like '--vision=*') { continue }

@@ -1,7 +1,7 @@
 <#
 pgo_q4lite.ps1 -- one pass of the profile-guided build of the q4_lite shape engine (Qwen4-35B-A3B), end to end.
 
-  .\pgo_q4lite.ps1                        # the whole thing, build number .38 (pinned), both programs
+  .\pgo_q4lite.ps1                        # the whole thing, build number .37 (pinned), both programs
   .\pgo_q4lite.ps1 -BuildNumber 38        # next arm
   .\pgo_q4lite.ps1 -From collect          # resume: stage 1 is built and packaged
   .\pgo_q4lite.ps1 -DryRun                # preflight and the plan only: builds nothing, stops nothing
@@ -22,9 +22,10 @@ config - measured on this machine 12-06:
                                qw4b here (a .strata Balanced build, --ple-gguf, 128K, int8 K/V).
 
 So the collection runs twice: once on strata.exe with qw4u's model and arguments, once on strata-q4-lite.exe with
-qw4b's.  Each profile is then used for that program only.  -Config / -SoloConfig set them; the defaults are the
-newest installed launch profile of each kind, so no path has to be typed.  A profile that cannot be found for a
-program leaves that program built without PGO (the other one still gets its own), and says so.
+qw4b's.  Each profile is then used for that program only.  -Config / -SoloConfig set them; the defaults are PINNED
+to qw4u.json (strata.exe, the UD-Q8_K_XL model) and qw4b.json (strata-q4-lite.exe, the Balanced model), so a
+collection never silently follows a newer profile.  A profile that cannot be found for a program leaves that
+program built without PGO (the other one still gets its own), and says so.
 
 What it does, in order:
   version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber (both
@@ -57,9 +58,9 @@ folder) + activate (pinned, and serving restarted with -RestartServe).  The only
 measurement: the optimization only pays off after you have checked it on your own prompts.
 #>
 param(
-    [int]$BuildNumber = 38,
-    [string]$Config = '',        # strata.exe: the launch profile of a q4_lite model that starts the entrypoint
-    [string]$SoloConfig = '',    # strata-q4-lite.exe: the launch profile that names the program
+    [int]$BuildNumber = 37,
+    [string]$Config = '',        # strata.exe: the launch profile that starts the entrypoint (pinned default: qw4u.json, the UD-Q8_K_XL model)
+    [string]$SoloConfig = '',    # strata-q4-lite.exe: the launch profile that names the program (pinned default: qw4b.json, the Balanced model)
     [string]$PromptFile = '',    # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
     [int]$MaxNew = 2000,
@@ -149,8 +150,19 @@ foreach ($need in @("$Src/CMakeLists.txt", (Join-Path $Src 'src\q4lite\CMakeList
 }
 foreach ($tool in @('cmake','ninja','git','strata')) { if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Fail "no $tool on the PATH" } }
 
-if (-not $Config) { $Config = Find-ShapeProfile }
-if (-not $SoloConfig) { $SoloConfig = Find-ShapeProfile -Standalone }
+# Pinned presets (user decision 12-08): strata.exe collects with qw4u's UD-Q8_K_XL model, the standalone with
+# qw4b's Balanced model - not "whatever profile is newest", so a collection never drifts.  A missing pinned file
+# falls back to the newest profile of that kind and says so.
+if (-not $Config) {
+    $pinned = Join-Path $StrataRoot 'launch\qw4u.json'
+    if (Test-Path $pinned) { $Config = $pinned; Say "config         : pinned qw4u.json (strata.exe, the UD-Q8_K_XL model)" }
+    else { $Config = Find-ShapeProfile; Say "WARN         : qw4u.json not found - using the newest entrypoint profile: $Config" }
+}
+if (-not $SoloConfig) {
+    $pinned = Join-Path $StrataRoot 'launch\qw4b.json'
+    if (Test-Path $pinned) { $SoloConfig = $pinned; Say "solo config    : pinned qw4b.json (strata-q4-lite.exe, the Balanced model)" }
+    else { $SoloConfig = Find-ShapeProfile -Standalone; Say "WARN         : qw4b.json not found - using the newest standalone profile: $SoloConfig" }
+}
 foreach ($c in @($Config, $SoloConfig)) { if ($c -and -not (Test-Path $c)) { Fail "no launch profile at $c" } }
 if (-not $Config -and -not $SoloConfig) {
     Fail @"

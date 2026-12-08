@@ -6,7 +6,7 @@ back on the result.
   .\build_activate.ps1                         # build x2 per engine -> deploy -> pin both -> restart serving
   .\build_activate.ps1 -NoServe                # activate both, leave serving stopped (you start it later)
   .\build_activate.ps1 -Preset qw4u            # what to serve afterwards (default: whatever was serving)
-  .\build_activate.ps1 -BuildNumber 38         # the build number is pinned at 38 (no further increments)
+  .\build_activate.ps1 -BuildNumber 37         # the build number is pinned at 37 (no further increments)
   .\build_activate.ps1 -From collect           # resume: stage 1 is built and packaged
   .\build_activate.ps1 -From activate         # build nothing: pin the packages already installed, then serve
   .\build_activate.ps1 -Shape ''               # the Strata engine only
@@ -28,9 +28,9 @@ Both are activated; they are separate pins in separate components, so activating
 takes the newest installed OFFICIAL Control as its base, swaps in this machine's CPython, lays THIS CHECKOUT's
 terminal/ (strata.py, strata_control/, strata_cli/, serve/, tools/, setup.py) over the payload and compiles every .pyc,
 so the Terminal and the server run the code in the working tree - the /NC endpoint, a launcher fix, a server change -
-instead of the release.  The version is <official Control base>.<BuildNumber> (today 0.1.76.38 on base 0.1.76), and it
+instead of the release.  The version is <official Control base>.<BuildNumber> (today 0.1.76.37 on base 0.1.76), and it
 is written by the script, unlike the engines' pin, into components\control\active.json - the one file the Terminal's
-hand-over and the app both read.  The build number (the fourth digit) is pinned at 38 for every pass, so a rerun of
+hand-over and the app both read.  The build number (the fourth digit) is pinned at 37 for every pass, so a rerun of
 the same source keeps the same version instead of inventing a new one.  The old pointer is copied to active.json.bak-<stamp> first.  This stage runs BEFORE
 the build pass, so a Control that will not build costs a few minutes, not a stopped model; and because serving is
 restarted at the end, the server that comes back up is the new Control's serve/server.py, not the release's.
@@ -50,7 +50,7 @@ IF IT STOPS:  the script says at which step, and the last line it prints is how 
 put both pins back where they were.
 #>
 param(
-    [int]$BuildNumber = 38,
+    [int]$BuildNumber = 37,
     [string]$Preset = '',            # what to serve afterwards; '' = whatever is serving now, else paths.ps1's
     [ValidateSet('all', 'version', 'stage1', 'package1', 'collect', 'merge', 'stage2', 'install', 'shape', 'activate')]
     [string]$From = 'all',
@@ -61,7 +61,7 @@ param(
     [switch]$IgnoreSourceDrift,
     [switch]$NoServe,                # activate both, do not start serving
     [switch]$Control,                # also build + install + activate the local Control (this checkout's terminal/)
-    [string]$ControlVersion = '',    # default <official Control base>.<BuildNumber>, e.g. 0.1.76.38
+    [string]$ControlVersion = '',    # default <official Control base>.<BuildNumber>, e.g. 0.1.76.37
     [switch]$DryRun,
     [string]$EnginePkg = ''          # default: <version in engine/CMakeLists.txt>-windows-x86_64-hip-local
 )
