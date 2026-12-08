@@ -442,6 +442,13 @@ def main() -> int:
     if target.exists():
         if not a.force:
             raise SystemExit(f"{target} exists (use --force to replace it)")
+        # a rerun of the same version (the build number is pinned) replaces what is installed; on
+        # Windows a read-only file makes plain shutil.rmtree give up, so clear the attribute first
+        for p in target.rglob("*"):
+            try:
+                os.chmod(p, 0o777)
+            except OSError:
+                pass
         shutil.rmtree(target)
     incoming = target.with_name(target.name + ".incoming")
     shutil.rmtree(incoming, ignore_errors=True)
@@ -459,7 +466,21 @@ def main() -> int:
     if check(incoming, version):
         print(f"\nthe copy under {incoming} failed its checks: {target} was NOT replaced.", file=sys.stderr)
         return 1
-    incoming.rename(target)
+    # The last step of a green build: name the verified copy. A freshly written folder can still be held
+    # briefly by an indexer or an antivirus (WinError 5 on a folder whose files are all closed), and
+    # failing here would discard a whole build for a handle that frees itself - retry instead.
+    last = None
+    for _attempt in range(5):
+        try:
+            incoming.rename(target)
+            last = None
+            break
+        except OSError as e:
+            last = e
+            time.sleep(2)
+    if last is not None:
+        raise SystemExit(f"the copy under {incoming} passed its checks but could not be named {target} "
+                         f"after 5 attempts: {last} - nothing was replaced")
     print(f"\ninstalled {version} at {target}")
     print((target / "HOW-TO-ENABLE.txt").read_text(encoding="utf-8"))
     return 0
