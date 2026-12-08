@@ -54,6 +54,28 @@ if (-not $version) { Write-Error "`--version` answered without a version number:
 Write-Output "engine binary : $exe"
 Write-Output "reports       : $(($vtxt -split "`n")[0])"
 
+# A rerun of the same version (the build number is pinned at 37) meets the package already there, and
+# add-build refuses that ("already added ... remove it first").  Clear the slot before asking for it.
+# Nothing may run from the folder while it is deleted - a serving engine holds its files open.
+$pkg    = "$version-windows-x86_64-hip-local"
+$pkgDir = Join-Path $EngLib $pkg
+if (Test-Path $pkgDir) {
+    if (@(Get-Process strata, strata-q4-lite -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Error "engine $pkg is installed and an engine is serving - stop it first (strata launch --stop), then re-run"
+        exit 7
+    }
+    Write-Output "same version already installed : removing $pkg so this build can take its slot"
+    & strata components remove $pkg --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
+    if ($LASTEXITCODE -ne 0 -or (Test-Path $pkgDir)) {
+        & strata components use newest --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
+        & strata components remove $pkg --family qwen --output json 2>&1 | ForEach-Object { "  $_" }
+    }
+    if (Test-Path $pkgDir) {
+        Write-Error "$pkgDir is still there - remove it by hand (strata components remove $pkg --family qwen), then re-run"
+        exit 1
+    }
+}
+
 # 2. BUILD.json: the build record for the package (backend, cards, toolchain, flags, source commit)
 $rocm = $Rocm
 $clang = Join-Path $ROCM 'lib/llvm/bin/clang++.exe'
@@ -107,6 +129,13 @@ $out = (& strata components add-build $BuildDir --backend $Backend --output json
 $code = $LASTEXITCODE
 Write-Output "add-build exit: $code"
 Write-Output ($out.Trim() -split "`n" | ForEach-Object { "  $_" })
+# A failed add-build (e.g. exit 2: the package is already there) must stop here: the library check below
+# would find the OLD package still listed and call this run installed - the collection then profiles the
+# old engine and writes no profraw (measured 12-08, a rerun of a pinned build number).
+if ($code -ne 0) {
+    Write-Output "RESULT: add-build failed (exit $code) - the stage-1 package was NOT installed"
+    exit 1
+}
 
 # 4. read the engine library back - the exit code alone does not say the package landed
 $pkg = "$version-windows-x86_64-hip-local"

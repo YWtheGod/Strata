@@ -237,6 +237,15 @@ if (Want 'stage1') {
 # ---------- 4. package stage 1 as a local engine, then sample from that instance ----------
 $RunDir = Join-Path $Root 'pgo-profiles/agent-run'
 if (Want 'package1') {
+    # A rerun of the same version (the build number is pinned) meets the installed package: add_local_build.ps1
+    # removes it, but only while nothing runs from that folder - stop serving here first when the serving engine IS
+    # this package (the same stop the collection needs a little later; -RestartServe / build_activate brings it back)
+    if ((Test-Path (Join-Path $EngDir "$Pkg\strata.exe")) -and (ActiveEngine) -eq $Pkg -and (ServingCount) -gt 0) {
+        Say "stopping serving: $Pkg is installed and serving; its slot has to be freed for this build's stage-1 package"
+        & strata launch --stop --output json 2>&1 | ForEach-Object { "    $_" }
+        for ($i = 0; $i -lt 20; $i++) { if ((ServingCount) -eq 0) { Say "  nothing serving after $($i*3)s"; break }; Start-Sleep -Seconds 3 }
+        if ((ServingCount) -gt 0) { Fail "still serving after 60 s - stop it (strata launch --stop) and re-run with -From package1" }
+    }
     $code = RunStep 'package1' "$PSScriptRoot/add_local_build.ps1" @('-BuildDir', "$Root/build-hip-pgo1")
     if ($code -ne 0) { Fail "packaging stage 1 failed (exit $code)" }
     if (-not (Test-Path (Join-Path $EngDir "$Pkg\strata.exe"))) { Fail "expected $EngDir\$Pkg\strata.exe after add-build" }
