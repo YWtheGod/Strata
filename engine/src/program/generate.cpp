@@ -1871,7 +1871,7 @@ MemSample mem_sample() {
 }
 
 // the stage the watchdog names: "<where> <detail>", and the prompt chunk a batched read is in (#251)
-// #1407: the file tier's activity as the OS counts it (Linux: major page faults and bytes read from storage). The #29
+// #1407: the file tier's activity as the OS counts it (bytes read and written to storage, plus page faults). The #29
 // watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts are re-read from the
 // pack (low RAM, mmap experts) can take minutes while the heartbeat stands still. Zero where unavailable.
 static uint64_t file_tier_activity() {
@@ -1892,17 +1892,24 @@ static uint64_t file_tier_activity() {
         char line[256];
         while (std::fgets(line, sizeof(line), f) != nullptr) {
             unsigned long long v = 0;
+            // write_bytes too (2026-12-09): a background spill of a parked conversation to the SSD tier is pure write
+            // I/O; counted as reads alone it looked like a stuck engine and the #29 watchdog aborted a spill that was
+            // progressing at ~22 MiB/s (52.6 s for 1.2 GiB; a normal spill is ~2 s).  #1407 is for "slow storage".
             if (std::sscanf(line, "read_bytes: %llu", &v) == 1) total += v >> 20;   // MiB
+            else if (std::sscanf(line, "write_bytes: %llu", &v) == 1) total += v >> 20;
         }
         std::fclose(f);
     }
     return total;
 #elif defined(_WIN32)
     // #1984 #1971: Windows had no measure here, so a prompt waiting on mapped-file page-ins never got the I/O allowance.
-    // Bytes read (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
+    // Bytes read and written (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost
+    // none).  Writes count since 2026-12-09: a background spill of a parked conversation to the SSD tier is pure write
+    // I/O - 1.2 GiB at 22 MiB/s took 52.6 s (a normal spill is ~2 s) while the watchdog counted none of it and aborted
+    // at 60 s; the #1407 allowance exists for exactly "slow storage or low RAM".
     uint64_t total = 0;
     IO_COUNTERS io{};
-    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += io.ReadTransferCount >> 20;
+    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += (io.ReadTransferCount + io.WriteTransferCount) >> 20;
     PROCESS_MEMORY_COUNTERS pmc{};
     // >> 3, not >> 6: a host that pages hard reads from the pagefile at ~200 faults a second (#2049: 190/s, one
     // thread waiting on one page at a time), which at >> 6 is 3 a second and never counted as busy
