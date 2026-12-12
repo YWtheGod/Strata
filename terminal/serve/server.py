@@ -5047,10 +5047,13 @@ class Service:
         return asked_l.startswith(cls._STRATA_MODEL_PREFIXES) or bool(cls._STRATA_SIZE_NAME.match(asked_l))
 
     def check_model(self, req) -> dict | None:
-        """#6621: reject mismatched Strata catalog model IDs (e.g. requesting `inkling-2-mini-sq-10` while Qwen is
-        loaded) and, when strict_model is enabled (--strict-model / strict_model: true / STRATA_STRICT_MODEL=1), any
-        unrecognized model ID.  Generic client placeholders ('gpt-4', 'x', etc.) and the loaded model's family base
-        alias (e.g. 'hy4-flash' when serving 'hy4-flash-sq-64') stay accepted by default (#297)."""
+        """Default (local change, replaces #6621): the requested model name is ignored - every request is answered
+        by the model that is loaded, whatever name it asks for; the reply's `model` is the loaded one (#297).
+        Only when strict_model is enabled (--strict-model / strict_model: true / STRATA_STRICT_MODEL=1) does an
+        unrecognized model ID get a 404: any name the loaded model does not answer to, case- and family-prefix-
+        insensitive ('qwen3.8-flash-next-iq3_s' is 'iq3_s')."""
+        if not self.strict_model:
+            return None                                       # ignore the asked name; the loaded model answers
         asked = req.get("model") if isinstance(req, dict) else None
         if not isinstance(asked, str) or not asked.strip():
             return None
@@ -5064,14 +5067,6 @@ class Service:
             return None
         bare = lambda s: self._FAMILY_PREFIX.sub("", s, count=1)       # noqa: E731 - "qwen3.8-flash-next-iq3_s" is "iq3_s"
         if bare(asked_l) in {bare(n) for n in loaded_l}:
-            return None
-        if not self.strict_model:
-            if any(n.startswith(asked_l + "-") for n in loaded_l):
-                return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air"):
-                return None
-        is_strata_id = self.is_strata_model_id(asked_l)
-        if not self.strict_model and not is_strata_id:
             return None
         aliases_note = f" (aliases: {', '.join(self.aliases)})" if self.aliases else ""
         return {

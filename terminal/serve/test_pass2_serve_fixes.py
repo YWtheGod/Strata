@@ -87,22 +87,23 @@ class TestCheckModelFamilyAlias(unittest.TestCase):
         return svc
 
     def test_family_base_alias_accepted_while_cross_family_and_wrong_quant_rejected(self):
+        # The default: the asked name is ignored, the loaded model answers under every name (local change,
+        # replaces #6621's default rejection of mismatched catalog IDs).
         hy4 = self._svc("hy4-flash-sq-64", hy4=True)
-        self.assertIsNone(hy4.check_model({"model": "hy4-flash-sq-64"}))
-        self.assertIsNone(hy4.check_model({"model": "hy4-flash"}))
-        self.assertIsNone(hy4.check_model({"model": "claude-sonnet-4-5-20250929"}))
-        self.assertIsNotNone(hy4.check_model({"model": "hy4-flash-sq-32"}))
-        self.assertIsNotNone(hy4.check_model({"model": "inkling-2-mini-sq-20"}))
+        for asked in ("hy4-flash-sq-64", "hy4-flash", "claude-sonnet-4-5-20250929", "hy4-flash-sq-32",
+                      "inkling-2-mini-sq-20"):
+            self.assertIsNone(hy4.check_model({"model": asked}))
 
         ink = self._svc("inkling-2-mini-sq-10", inkling=True)
-        self.assertIsNone(ink.check_model({"model": "inkling-2-mini"}))
-        self.assertIsNotNone(ink.check_model({"model": "inkling-2-mini-sq-20"}))
-        self.assertIsNotNone(ink.check_model({"model": "hy4-flash"}))
+        for asked in ("inkling-2-mini", "inkling-2-mini-sq-20", "hy4-flash"):
+            self.assertIsNone(ink.check_model({"model": asked}))
 
-        # strict_model rejects family base aliases too
+        # strict_model rejects everything the loaded model does not answer to, family base aliases too
         hy4.strict_model = True
         self.assertIsNotNone(hy4.check_model({"model": "hy4-flash"}))
         self.assertIsNone(hy4.check_model({"model": "hy4-flash-sq-64"}))
+        self.assertIsNotNone(hy4.check_model({"model": "hy4-flash-sq-32"}))
+        self.assertIsNotNone(hy4.check_model({"model": "inkling-2-mini-sq-20"}))
 
 
 class TestHy4AndInklingEffortAndWebUI6680(unittest.TestCase):
