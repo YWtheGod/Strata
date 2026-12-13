@@ -9,11 +9,13 @@ words instead of guessing.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -398,6 +400,8 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._engine_report: dict | None = None       # the last engine_component.status(), remembered for a while (engine_report below)
+        self._engine_report_at = 0.0
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -451,25 +455,53 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
-    def installed_backend(self) -> str | None:
-        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+    # ---- the installed engine, asked once
+    # engine_component.status() proves an engine is complete by walking every file its package lists: on the AMD Windows PC this was
+    # measured on that is 1,050 files of engine plus 4,229 of the model shape's engine, and 1.12 s. The screens ask "which engine is
+    # installed" while they draw their title line (#5109), so every cursor move paid it - the same trap as hashing the engine's big
+    # files on every key, which strata_control/engine_component.py records for #6278 and #5940. The answer is kept for
+    # ENGINE_REPORT_TTL_S (a screen left open does eventually look again); whatever installs or updates an engine calls
+    # forget_engine(), and fresh=True asks now.
+    ENGINE_REPORT_TTL_S = 120.0
+
+    def engine_report(self, fresh: bool = False) -> dict:
+        """The installed engine's report (`engine_component.status()` of the components folder of this computer),
+        asked once and kept: a report that could not be made is not kept, so the next question tries again,
+        and every caller gets its own copy."""
+        if (self._engine_report is not None and not fresh
+                and time.monotonic() - self._engine_report_at < self.ENGINE_REPORT_TTL_S):
+            return copy.deepcopy(self._engine_report)
         try:
             from strata_control import engine_component as ec
             rep = ec.status()
+        except Exception:                                    # noqa: BLE001 - nothing to remember: the next question asks again
+            return {}
+        if not isinstance(rep, dict):                        # a stand-in that answers with something else: same, ask again next time
+            return {}
+        self._engine_report, self._engine_report_at = rep, time.monotonic()
+        return copy.deepcopy(rep)
+
+    def forget_engine(self) -> None:
+        """An engine was installed, updated or replaced (or a model shape's engine with it): the next look reads the components folder again."""
+        self._engine_report, self._engine_report_at = None, 0.0
+
+    def installed_backend(self) -> str | None:
+        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+        try:
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("backend")
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             pass
         return None
 
     def installed_engine_root(self) -> str | None:
         """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("root")
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             pass
         return None
 
@@ -801,10 +833,9 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "present"
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
-        except Exception:                                    # noqa: BLE001
+        except Exception:                                    # noqa: BLE001 - a report that is not shaped like one
             exe = None
         if not exe:
             return "unknown"

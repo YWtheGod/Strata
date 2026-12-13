@@ -1,7 +1,10 @@
 """#6278 (and #5940, #5819): `strata launch` took seconds per key on some PCs. Every screen asks which engine is installed on every paint
 (the step list asks whether the Drafting step exists: Catalog.installed_backend -> engine_component.status), and status() read the engine's whole
 entrypoint (171 MB on Windows CUDA) to check its SHA-256 each time: 120 ms per call here with the file in the cache, seconds on a slow disk or with a
-virus checker, and several calls per key. The check is made once per file as it is on disk."""
+virus checker, and several calls per key. The check is made once per file as it is on disk.
+The other half of the cost is the walk itself: proving a package complete reads the list of every file in it, 1,050 of the engine plus 4,229 of the
+model shape's engine on the AMD Windows PC this was measured on, 1.12 s per key with the hashes already kept. That question - "which engine is
+installed" - is now answered from a report the Catalog keeps; what installs an engine, and a screen left open for two minutes, ask again."""
 
 from __future__ import annotations
 
@@ -11,9 +14,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from strata_cli.launch import runner, settings as S
 from strata_control import engine_component as ec
+from tests.terminal.launch_support import HW_12, Home, catalog
 from tests.terminal.test_engine_component import make_package, speak_about_pc
 from tests.terminal.test_launch_tui import Base, make_ctx, press
+
+REPORT = {"usable": True, "engine": {"backend": "hip", "root": "C:/strata-engine", "exe": "C:/strata-engine/strata.exe",
+                                      "version": "0.1.78.37"}}
 
 
 class QuickCheckReadsTheEntrypointOnce(unittest.TestCase):
@@ -122,6 +130,106 @@ class WizardKeysDoNotReadTheEngine(Base):
                     await press(pilot, *(["down"] * 20), pause=0.0)
                 self.assertLessEqual(sha.call_count, 1)
         self.run_app(case, ctx=ctx)
+
+
+class TheEngineQuestionIsAskedOnce(Base):
+    """Forty keys on the steps, with the hashes already kept (the test above): what is left is the walk of the package lists.
+    It happens once for a run of the screens, not once per key."""
+
+    def setUp(self):
+        super().setUp()
+        self.status = mock.Mock(return_value=REPORT)
+        p = mock.patch("strata_control.engine_component.status", self.status)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_moving_about_the_screens_walks_the_packages_once(self):
+        ctx = make_ctx()
+
+        async def case(app, pilot, ctx):
+            await press(pilot, *[("enter" if i % 2 else "down") for i in range(14)], pause=0.05)
+            self.assertEqual(ctx.catalog.installed_backend(), "hip")           # and the answer is the real one
+            self.assertGreaterEqual(self.status.call_count, 1)                 # it really did ask, once
+            self.assertLessEqual(self.status.call_count, 2)                    # not once per key
+        self.run_app(case, ctx=ctx)
+
+
+class TheCatalogKeepsTheReport(unittest.TestCase):
+    def setUp(self):
+        self.home = Home().__enter__()
+        self.addCleanup(self.home.__exit__, None, None, None)
+        self.status = mock.Mock(return_value=REPORT)
+        p = mock.patch("strata_control.engine_component.status", self.status)
+        p.start()
+        self.addCleanup(p.stop)
+        self.cat = catalog(HW_12)
+
+    def test_the_engine_is_asked_once_however_often_the_screens_ask(self):
+        for _ in range(30):
+            self.cat.installed_backend()
+            self.cat.installed_engine_root()
+            self.cat.reader_state()
+        self.assertEqual(self.status.call_count, 1)
+        self.assertEqual(self.cat.installed_backend(), "hip")
+        self.assertEqual(self.cat.installed_engine_root(), "C:/strata-engine")
+        self.assertEqual(self.cat.engine_report(fresh=True)["engine"]["exe"], "C:/strata-engine/strata.exe")
+        self.assertEqual(self.status.call_count, 2)                            # fresh=True asks now
+
+    def test_a_caller_editing_its_copy_does_not_change_the_next_one(self):
+        rep = self.cat.engine_report()
+        rep["usable"] = False
+        rep["engine"]["exe"] = "changed by a caller"
+        again = self.cat.engine_report()
+        self.assertTrue(again["usable"])
+        self.assertEqual(again["engine"]["exe"], "C:/strata-engine/strata.exe")
+        self.assertEqual(self.status.call_count, 1)
+
+    def test_a_screen_left_open_asks_again_after_a_while(self):
+        self.cat.ENGINE_REPORT_TTL_S = 0.0                                     # the two minutes are up
+        self.cat.installed_backend()
+        self.cat.installed_backend()
+        self.assertEqual(self.status.call_count, 2)
+
+    def test_a_report_that_could_not_be_made_is_not_kept(self):
+        self.status.side_effect = OSError("the components folder could not be read")
+        self.assertIsNone(self.cat.installed_backend())
+        self.status.side_effect = None
+        self.assertEqual(self.cat.installed_backend(), "hip")
+        self.assertEqual(self.status.call_count, 2)                            # no "there is no engine" is remembered
+
+    def test_a_report_that_is_not_shaped_like_one_is_not_kept(self):
+        self.status.return_value = "not a report"
+        self.assertIsNone(self.cat.installed_backend())
+        self.status.return_value = REPORT
+        self.assertEqual(self.cat.installed_backend(), "hip")
+        self.assertEqual(self.status.call_count, 2)
+
+
+class AnInstallAsksAgain(unittest.TestCase):
+    def setUp(self):
+        self.home = Home().__enter__()
+        self.addCleanup(self.home.__exit__, None, None, None)
+        self.status = mock.Mock(return_value=REPORT)
+        p = mock.patch("strata_control.engine_component.status", self.status)
+        p.start()
+        self.addCleanup(p.stop)
+        self.cat = catalog(HW_12)
+
+    def test_the_runner_forgets_when_an_engine_may_have_changed(self):
+        self.cat.installed_backend()
+        runner.Runner(S.LaunchSettings(family="qwen", model="IQ3_XXS"), catalog=self.cat).engine_changed()
+        self.cat.installed_backend()
+        self.assertEqual(self.status.call_count, 2)
+
+    def test_fetching_a_shape_engine_forgets_the_answer(self):
+        self.cat.installed_backend()
+        r = runner.Runner(S.LaunchSettings(family="qwen", model="IQ3_XXS"), catalog=self.cat)
+        with mock.patch("strata_control.shape_engine.ensure", mock.Mock(return_value=None)), \
+             mock.patch.object(runner.Runner, "no_engine", lambda self, w: None), \
+             mock.patch.object(runner.Runner, "model_title", lambda self: "IQ3_XXS"):
+            r.ensure_shape_engine("q4_lite")
+        self.cat.installed_backend()
+        self.assertEqual(self.status.call_count, 2)
 
 
 class PresetListIsReadOncePerChange(Base):

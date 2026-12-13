@@ -1306,6 +1306,11 @@ class Runner:
                 self.notices.append(note)
 
     # ---- 1. the engine
+    def engine_changed(self) -> None:
+        """Whatever ran may have installed, updated or replaced an engine (or a model shape's engine): the screens read the components
+        folder again instead of the report they kept (Catalog.engine_report)."""
+        self.catalog.forget_engine()
+
     def ensure_engine(self) -> None:
         if S.is_hy4_gguf(self.s):
             from strata_control import hy4_flash
@@ -1371,6 +1376,7 @@ class Runner:
                     self.emit("engine", str(ev.get("message") or ""))
             last = ev
         code = p.wait()
+        self.engine_changed()                                        # the update may have installed a package: the screens ask again on the next look
         if stale:
             # an engine is there and was too old: warn, never refuse (round 8, M: 0.1.45.3 was reused although 0.1.47 existed, and Gyro-S failed
             # on kernels only the newer engine has). Whatever the update did, say where it stands.
@@ -1499,6 +1505,7 @@ class Runner:
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
                                   automatic=True)     # with an engine installed, a check nobody asked for (netpolicy rule 4b)
+        self.engine_changed()                                        # this shape's engine may be new here: the screens ask again on the next look
         if exe is None:
             self.no_engine(said[-1] if said else shape_engine.WORDS["fetch_failed"].format(model=name, why="nothing was fetched"))
             return
