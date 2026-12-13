@@ -191,6 +191,17 @@ function ControlWanted {
         return @{ version = [string]$j.control_version; tag = [string]$j.tag; product = [string]$j.product_version }
     } catch { return $null }
 }
+# The remote that carries the official releases: the one whose URL is Niko1221/Strata.  A clone whose origin is the
+# author's own fork (this one since 2026-12-13) must not be read for a release tag there - the fork only holds the
+# tags copied when it was made - so the remote is picked by URL, and a plain upstream clone still answers "origin".
+function ReleaseRemote {
+    foreach ($r in @(& git remote 2>$null)) {
+        $u = @(& git remote get-url $r 2>$null)[0]
+        if ("$u" -match 'Niko1221/Strata') { return $r }
+    }
+    return 'origin'
+}
+
 function ResolveControlBase {
     # Which official Control the local build takes over, and how it gets there.  Decides only - it writes nothing
     # (ExtractControlFromTag does the work; BuildControl calls it on 'extract').
@@ -221,7 +232,7 @@ function ResolveControlBase {
         $commit = @(& git rev-parse --verify --quiet "$tag^{commit}" 2>$null)[0]
         if (-not $commit) {
             Say "base           : tag $tag is not in this repo yet - one targeted fetch to try"
-            & git fetch --no-tags origin "refs/tags/${tag}:refs/tags/$tag" 2>$null | Out-Null
+            & git fetch --no-tags (ReleaseRemote) "refs/tags/${tag}:refs/tags/$tag" 2>$null | Out-Null
             $commit = @(& git rev-parse --verify --quiet "$tag^{commit}" 2>$null)[0]
         }
         if ($commit) {
