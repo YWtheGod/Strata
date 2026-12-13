@@ -1,3 +1,26 @@
+> ## This branch: `nocache`, on a fork
+>
+> This is a **fork of [Niko1221/Strata](https://github.com/Niko1221/Strata)**, and `nocache` is its default branch: the working copy of one PC (Windows 11, AMD Radeon RX 7800 XT). Everything below this box is Strata exactly as upstream wrote it.
+>
+> **What the branch is for.** An agent-style server answers a side question — a title, a summary, a probe — in between the turns of a chat. Sent as a normal generation request, that side request takes the engine's session away from the chat, and the chat then reads its whole prompt again. This branch started with the fix for that, and its name is short for *does not touch the cache*: the engine learned `NCGEN` / `NCGENI`, and the server answers the same endpoints under `/NC/…`, so a side request costs only its own prompt read and the chat resumes where it stopped. Two more things came from running the machine every day: a build path for the AMD engine and the Control from this checkout, and a launch wizard that asks "which engine is installed" once per run instead of on every keystroke.
+>
+> **What is on it** — 35 commits of our own over upstream `main` `68d642db5` (product 0.2.30, engine 0.1.79), 47 files, plus 8 merge commits that bring in each release:
+>
+> | Where | The change |
+> | --- | --- |
+> | `engine/` | `NCGEN` / `NCGENI` on the stdio line protocol — a `GEN` read from its first token, that parks nothing and restores nothing ([docs/BATCHING.md](docs/BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve)). `file_tier_activity` counts written bytes as well as read ones, so a slow background spill is no longer mistaken for a stalled engine (#29, #1407). |
+> | `terminal/serve/` | `/NC/v1/chat/completions` and `/NC/v1/messages` — the same body, reply and errors as `/v1`, on an address that keeps a chat's place, and always without thinking ([docs/DETAILS.md](docs/DETAILS.md) lists them). The loaded model answers every request: the model name in the request is ignored by default, and `strict` asks for the old refusal back. `terminal/serve/test_nc_endpoint.py` covers both rules. |
+> | `terminal/strata_cli/launch/` | The wizard's engine question is answered once per run of the screens, not on every paint: 1.4 s per key to 84 ms median on this PC. |
+> | `terminal/strata_control/` | `strata components use` names the engine *family* when one folder name is installed for two of them — here the Qwen engine and a model shape's engine carry the same folder name. |
+> | `terminal/tools/`, `tools/` | `ncgen_gate.py` — the A/B proof that a side request changes nothing the chat reads back, token for token; `check_nc_no_thinking.py` — the checks against a running server that `/NC` really does answer without thinking. |
+> | `tools/hip-local/`, `tools/packaging/` | Build, package and switch in a local HIP/AMD engine, the `q4_lite` shape engine and a local Control from this checkout: the PGO passes, the manifest sync, `package_control_local.py`. Local packages carry a `.37` build stamp; the version lines in the tree stay at upstream's 0.2.30 and 0.1.79. |
+>
+> **What is not on it.** No model files, no logs, no crash dumps, no personal settings. The integrity rules in `strata_control` — `verify()`, `resolve()`, the hashing — are untouched, and the test that pins a start reading every file of the package it picks still passes.
+>
+> **How it is kept.** Upstream `main` is merged in after each release, and the merge commit says what it brought and what had to be kept by hand — always the `NCGEN` and `/NC` endpoints, the no-thinking rule, and the local build tools. `git log --merges origin/main..nocache` reads as this PC's release history.
+>
+> **A change meant for Strata itself never rides on this branch.** It is written on a separate clone of upstream `main`, as one commit with no fork history, and opened as a pull request ([#9636](https://github.com/Niko1221/Strata/pull/9636) is one). Whatever upstream accepts comes back here in the ordinary merge.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
