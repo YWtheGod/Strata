@@ -4,7 +4,7 @@
 >
 > **What the branch is for.** An agent-style server answers a side question — a title, a summary, a probe — in between the turns of a chat. Sent as a normal generation request, that side request takes the engine's session away from the chat, and the chat then reads its whole prompt again. This branch started with the fix for that, and its name is short for *does not touch the cache*: the engine learned `NCGEN` / `NCGENI`, and the server answers the same endpoints under `/NC/…`, so a side request costs only its own prompt read and the chat resumes where it stopped. Two more things came from running the machine every day: a build path for the AMD engine and the Control from this checkout, and a launch wizard that asks "which engine is installed" once per run instead of on every keystroke.
 >
-> **What is on it** — 35 commits of our own over upstream `main` `68d642db5` (product 0.2.30, engine 0.1.79), 47 files, plus 8 merge commits that bring in each release:
+> **What is on it** — 37 commits of our own over upstream `main` `a88dd1868` (product 0.2.31, engine 0.1.80), 50 files, plus 9 merge commits that bring in each release:
 >
 > | Where | The change |
 > | --- | --- |
@@ -13,11 +13,11 @@
 > | `terminal/strata_cli/launch/` | The wizard's engine question is answered once per run of the screens, not on every paint: 1.4 s per key to 84 ms median on this PC. |
 > | `terminal/strata_control/` | `strata components use` names the engine *family* when one folder name is installed for two of them — here the Qwen engine and a model shape's engine carry the same folder name. |
 > | `terminal/tools/`, `tools/` | `ncgen_gate.py` — the A/B proof that a side request changes nothing the chat reads back, token for token; `check_nc_no_thinking.py` — the checks against a running server that `/NC` really does answer without thinking. |
-> | `tools/hip-local/`, `tools/packaging/` | Build, package and switch in a local HIP/AMD engine, the `q4_lite` shape engine and a local Control from this checkout: the PGO passes, the manifest sync, `package_control_local.py`. Local packages carry a `.37` build stamp; the version lines in the tree stay at upstream's 0.2.30 and 0.1.79. |
+> | `tools/hip-local/`, `tools/packaging/` | Build, package and switch in a local HIP/AMD engine, the `q4_lite` shape engine and a local Control from this checkout: the PGO passes, the manifest sync, `package_control_local.py`. Local packages carry a `.37` build stamp; the version lines in the tree stay at upstream's 0.2.31 and 0.1.80. |
 >
 > **What is not on it.** No model files, no logs, no crash dumps, no personal settings. The integrity rules in `strata_control` — `verify()`, `resolve()`, the hashing — are untouched, and the test that pins a start reading every file of the package it picks still passes.
 >
-> **How it is kept.** Upstream `main` is merged in after each release, and the merge commit says what it brought and what had to be kept by hand — always the `NCGEN` and `/NC` endpoints, the no-thinking rule, and the local build tools. `git log --merges origin/main..nocache` reads as this PC's release history.
+> **How it is kept.** Upstream `main` is merged in after each release, and the merge commit says what it brought and what had to be kept by hand — always the `NCGEN` and `/NC` endpoints, the no-thinking rule, and the local build tools. `git log --merges upstream/main..nocache` reads as this PC's release history: nine merges, the last one upstream `main` `a88dd1868`.
 >
 > **A change meant for Strata itself never rides on this branch.** It is written on a separate clone of upstream `main`, as one commit with no fork history, and opened as a pull request ([#9636](https://github.com/Niko1221/Strata/pull/9636) is one). Whatever upstream accepts comes back here in the ordinary merge.
 
