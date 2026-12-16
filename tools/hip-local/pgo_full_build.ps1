@@ -50,7 +50,7 @@ param(
     [ValidateSet('', 'q4_lite')][string]$Shape = '',
     [string]$ShapeFrom = '',
     [string]$ShapeConfig = '',        # strata.exe:        the launch profile that starts the entrypoint (qw4u here)
-    [string]$ShapeSoloConfig = ''     # strata-q4-lite.exe: the launch profile that names the program (qw4b here)
+    [string]$ShapeSoloConfig = ''     # strata-q4-lite.exe: the launch profile that names the program (qw4q2 here)
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
 # The Strata engine is built flash_next (STRATA_GEOMETRY unset), so ITS collection profile must be a flash_next
@@ -82,7 +82,7 @@ if ($Config -and (Test-Path $Config)) {
     try {
         $cfgArch = [string](Get-Content $Config -Raw | ConvertFrom-Json).arch
         if ($cfgArch -like 'qwen4exp_q4*') {
-            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (q38); the q4_lite engine collects with qw4u (pgo_q4lite.ps1 selects it itself)"
+            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (q38); the q4_lite engine collects with qw4u (main arm) and qw4q2 (solo arm), which pgo_q4lite.ps1 pins itself)"
         }
     } catch { }
 }

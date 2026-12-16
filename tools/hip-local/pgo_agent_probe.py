@@ -46,7 +46,7 @@ DEFAULT_CONFIG = os.environ.get("STRATA_RUN_CONFIG") or os.path.expandvars(r"%LO
 # the Strata engine the profile the machine serves with (paths.ps1's $RunCfg, q38.json).  A flash_next
 # engine (the Strata engine) refuses a q4_lite-geometry model at load (strata::geometry_unsupported), so
 # profiling THAT exe needs a flash_next profile (--config q38.json); the q4_lite engine's own pass
-# (pgo_q4lite.ps1) collects with qw4u.
+# (pgo_q4lite.ps1) collects with qw4u (main arm) and qw4q2 (solo arm).
 DEFAULT_PROMPTS = ["请创作一个爱情故事", "请创作一个鬼故事", "请创作一个武侠故事", "请写一段产品介绍文案"]
 # server.py: QUIT gets 20 s (unpinning tens of GB takes a while), then terminate, then kill.
 QUIT_WAIT_S, TERM_WAIT_S, KILL_WAIT_S = 20, 5, 20

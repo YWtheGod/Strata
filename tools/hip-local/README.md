@@ -79,7 +79,7 @@ turn costs; four 13-token stories only ever described the decode loop's first st
 - The probe reports the prompt as `19000 chars, 14309 tokens` before it starts, and refuses a missing file
   before anything is stopped.
 - Both shape programs get the same document, each with its own launch profile, so `pgo_q4lite.ps1` collects
-  the same load twice (qw4u's `strata.exe`, then qw4b's `strata-q4-lite.exe`).
+  the same load twice (qw4u's `strata.exe`, then qw4q2's `strata-q4-lite.exe`).
 
 One PowerShell trap cost a whole run: `-output=$Out` on `llvm-profdata` is split into tokens, the tool
 exits 0 and writes no file. Pass it as one quoted argument.
@@ -214,9 +214,9 @@ Which profile runs which program matters (`"exe"` in the run config, `engine_com
 | `component:strata-q4-lite` | the component's **entrypoint**, `strata.exe` — the Strata engine at the q4_lite geometry | qw4u: Qwen4-35B-A3B UD-Q8_K_XL GGUF pack, `--vision`, 128K. The serving process is `…\0.1.74-windows-x86_64-hip-rdna3\strata.exe` and its log carries `strata serve: checkpoint pool: …` |
 | `component:strata-q4-lite/strata-q4-lite` | the **standalone** program | qw4b: a `.strata` Balanced build, `--ple-gguf`, 128K, int8 K/V |
 
-So `-Config` (default: the newest profile that starts `strata.exe`) profiles the entrypoint with qw4u's model and
-arguments — the model that is actually served — and `-SoloConfig` (default: the newest that names the program) profiles
-the standalone with qw4b's. A program whose profile cannot be found is built without PGO and the script says so; the
+So `-Config` (pinned default: qw4u.json) profiles the entrypoint with qw4u's model and
+arguments — the model that is actually served — and `-SoloConfig` (pinned default: qw4q2.json) profiles
+the standalone with qw4q2's. A program whose profile cannot be found is built without PGO and the script says so; the
 other one still gets its own profile.
 
 `pgo_q4lite.ps1` is the one command for the whole thing. It runs both builds (instrumented, then optimized), packages
