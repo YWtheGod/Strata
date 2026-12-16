@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][string]$Label,
     [int]$MaxNew = 256,
-    [string]$Config = '',        # the launch profile whose engine args this cell runs with; '' = the running service's (qw38 here).  A q4_lite cell passes qw4u.json (strata.exe) or qw4b.json (strata-q4-lite.exe)
+    [string]$Config = '',        # the launch profile whose engine args this cell runs with; '' = the running service's (q38 here).  A q4_lite cell passes qw4u.json (strata.exe) or qw4b.json (strata-q4-lite.exe)
     [switch]$DryRun
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')

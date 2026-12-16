@@ -78,7 +78,7 @@ param(
     [string]$EnginePkg = ''          # default: <version in engine/CMakeLists.txt>-windows-x86_64-hip-local
 )
 
-# Trap: paths.ps1 below also sets $Preset (the profile IT serves with, qw38 here).  The -Preset a person passed has
+# Trap: paths.ps1 below also sets $Preset (the profile IT serves with, q38 here).  The -Preset a person passed has
 # to be read before the dot-source or it is silently replaced by that one.
 $WantPreset = $Preset
 

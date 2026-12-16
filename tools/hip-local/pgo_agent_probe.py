@@ -42,10 +42,11 @@ ROOT = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("STRATA_WORK") or (ROOT.parents[2].parent / "strata-hip-build"))
 
 DEFAULT_CONFIG = os.environ.get("STRATA_RUN_CONFIG") or os.path.expandvars(r"%LOCALAPPDATA%\Strata\launch\qw4u.json")
-# The collection's model and parameters are qw4u's (Qwen4-35B-A3B UD-Q8_K_XL, 256K, --prefill 4096, --spec 2):
-# that is the profile this machine actually serves with.  A flash_next engine (the Strata engine) refuses a
-# q4_lite-geometry model at load (strata::geometry_unsupported), so profiling THAT exe needs a flash_next profile
-# (--config qw38.json); the q4_lite engine's own pass (pgo_q4lite.ps1) collects with qw4u.
+# The collection's model and parameters come from --config.  Since 2026-12-16 the managed chain hands
+# the Strata engine the profile the machine serves with (paths.ps1's $RunCfg, q38.json).  A flash_next
+# engine (the Strata engine) refuses a q4_lite-geometry model at load (strata::geometry_unsupported), so
+# profiling THAT exe needs a flash_next profile (--config q38.json); the q4_lite engine's own pass
+# (pgo_q4lite.ps1) collects with qw4u.
 DEFAULT_PROMPTS = ["请创作一个爱情故事", "请创作一个鬼故事", "请创作一个武侠故事", "请写一段产品介绍文案"]
 # server.py: QUIT gets 20 s (unpinning tens of GB takes a while), then terminate, then kill.
 QUIT_WAIT_S, TERM_WAIT_S, KILL_WAIT_S = 20, 5, 20

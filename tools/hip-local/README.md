@@ -25,7 +25,7 @@ directory; each root can be overridden:
 | `$Rocm` | `$Work/rocmenv/Lib/site-packages/_rocm_sdk_devel` | `ROCM_ROOT` |
 | `$LocalPython` | `python` on the PATH | `STRATA_PY312` |
 | `$ControlDir` | `components/control/active.json` → `folder`, else the newest folder with `serve\server.py` | — |
-| `$RunCfg` | `%LOCALAPPDATA%\Strata\launch\qw38.json` | `STRATA_RUN_CONFIG` |
+| `$RunCfg` | `%LOCALAPPDATA%\Strata\launch\q38.json` | `STRATA_RUN_CONFIG` |
 | `$RunArgs` | the engine argv recorded in `$RunCfg` | — |
 
 `$RunArgs` matters: the benchmark and the profile-collecting scripts run the engine with exactly the

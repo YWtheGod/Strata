@@ -54,7 +54,8 @@ param(
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
 # The Strata engine is built flash_next (STRATA_GEOMETRY unset), so ITS collection profile must be a flash_next
-# one ($RunCfg, qw38 here): a q4_lite-geometry profile (qw4u) names a model the flash_next engine refuses at
+# one ($RunCfg, q38 here - the profile this machine serves with, so the profile lands on the code paths the
+# service actually runs): a q4_lite-geometry profile (qw4u) names a model the flash_next engine refuses at
 # load (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).  The q4_lite engine collects with
 # qw4u in pgo_q4lite.ps1, which auto-selects that profile - the two engines never share a collection profile.
 if (-not $Config) { $Config = $RunCfg }
@@ -81,7 +82,7 @@ if ($Config -and (Test-Path $Config)) {
     try {
         $cfgArch = [string](Get-Content $Config -Raw | ConvertFrom-Json).arch
         if ($cfgArch -like 'qwen4exp_q4*') {
-            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (qw38); the q4_lite engine collects with qw4u (pgo_q4lite.ps1 selects it itself)"
+            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (q38); the q4_lite engine collects with qw4u (pgo_q4lite.ps1 selects it itself)"
         }
     } catch { }
 }

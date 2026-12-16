@@ -22,7 +22,7 @@
 #   $ControlPy    $ControlDir\python\python.exe   (the Control interpreter)
 #   $ServerPy     $ControlDir\serve\server.py     (the OpenAI- and Anthropic-compatible server)
 #   $RunCfg       the launch profile this machine serves with
-#                 $env:STRATA_RUN_CONFIG, else $StrataRoot\launch\qw38.json
+#                 $env:STRATA_RUN_CONFIG, else $StrataRoot\launch\q38.json
 #   $Preset       that profile's name (its file name), which is what `strata launch --preset` takes
 #   $EngineLog    the engine log of that profile ($RunCfg's folder, <name>.engine.log)
 #   $RunArgs      the engine argv recorded in $RunCfg ("args"), as a string array
@@ -75,7 +75,7 @@ if (-not $ControlDir) { Write-Warning "paths.ps1: no Control component with serv
 $ControlPy = if ($ControlDir) { Join-Path $ControlDir 'python\python.exe' } else { $null }
 $ServerPy  = if ($ControlDir) { Join-Path $ControlDir 'serve\server.py' } else { $null }
 
-$RunCfg = if ($env:STRATA_RUN_CONFIG) { $env:STRATA_RUN_CONFIG } else { Join-Path $StrataRoot 'launch\qw38.json' }
+$RunCfg = if ($env:STRATA_RUN_CONFIG) { $env:STRATA_RUN_CONFIG } else { Join-Path $StrataRoot 'launch\q38.json' }
 $Preset = [System.IO.Path]::GetFileNameWithoutExtension($RunCfg)
 $EngineLog = Join-Path (Split-Path -Parent $RunCfg) "$Preset.engine.log"
 
