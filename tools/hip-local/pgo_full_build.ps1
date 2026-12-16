@@ -341,7 +341,16 @@ if (Want 'install') {
             if ($back) {
                 Say "switching away from $Pkg before deleting it: strata components use $back --family qwen"
                 & strata components use $back --family qwen --output json 2>&1 | ForEach-Object { "    $_" }
-                if (ActiveEngine -eq $Pkg) {
+                # `components use` answers ok before the engine list shows the new active row; re-read a few
+                # times so a short propagation delay is not mistaken for a failed switch (measured 12-16: the
+                # switch to the back-out engine returned ok, yet the first ActiveEngine read still saw the old
+                # pin and the run stopped here for nothing).
+                $moved = $false
+                for ($t = 0; $t -lt 4; $t++) {
+                    if ((ActiveEngine) -ne $Pkg) { $moved = $true; break }
+                    Start-Sleep -Seconds 2
+                }
+                if (-not $moved) {
                     Fail "the pin did not move off $Pkg (components use $back failed) - remove would refuse the active engine; fix the reason above and re-run -From install"
                 }
             } else {

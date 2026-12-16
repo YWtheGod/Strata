@@ -33,6 +33,17 @@ if (-not (Test-Path $ProfData)) {
 }
 Get-Item $ProfData | ForEach-Object { "profile    : {0}  {1:N0} bytes  {2}" -f $_.FullName, $_.Length, $_.LastWriteTime }
 
+# ninja does not list the profdata as a dependency of the compile rules, so a profile that changed since the
+# last stage-2 build would leave the old objects in place ("no work to do") and the binary stays optimized for
+# the OLD profile.  When the profile is newer than the stage-2 binary already in $BIN, force a fresh build so
+# -fprofile-use actually reads this profile.  (Measured 12-16: a q38 re-collect left the 11:02 qw38 stage-2
+# binary in place, so the "new" stage-2 was still the old qw38 one.)
+$exe2 = Join-Path $BIN 'strata.exe'
+if ((Test-Path $exe2) -and ((Get-Item $ProfData).LastWriteTime -gt (Get-Item $exe2).LastWriteTime)) {
+    Write-Output "profile is newer than the stage-2 build in $BIN - forcing a fresh rebuild so -fprofile-use reads the new profile"
+    Remove-Item $BIN -Recurse -Force
+}
+
 # A profile only says something about the code it measured. If a source file is newer than the profile,
 # clang matches those functions by name and reuses counts that were never collected for the new body:
 # worse than no PGO at all. Warn instead of quietly building that.
