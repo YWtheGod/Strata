@@ -19,14 +19,13 @@ config - measured on this machine 12-06:
                                Its process is …\0.1.74-…-hip-rdna3\strata.exe and its log carries the Strata engine's
                                lines ("strata serve: checkpoint pool: …").
   <package>\strata-q4-lite.exe  the standalone program.  "exe": "component:strata-q4-lite/strata-q4-lite" names it -
-                               qw4b here.  It has no collection arm any more (solo now samples qw4q2 on the
-                               entrypoint) and is built without PGO.
+                               qw4b here (Qwen4-35B-A3B Balanced .strata model, --max-ctx 131072 --kv int8).
 
-Both collection arms now sample strata.exe (the entrypoint): the main arm with qw4u's args, the solo arm with
-qw4q2's (qw4u/qw4q2/qw4unc all resolve to the entrypoint, and only the entrypoint accepts their --pack args).
-The two merged profiles are combined into one -ProfData for strata.exe.  -Config / -SoloConfig set them; the
-defaults are PINNED to qw4u.json (UD-Q8_K_XL) and qw4q2.json (IQ2_S), so a collection never silently follows a
-newer profile.
+THREE collection arms: main (qw4u) and solo (qw4q2) both sample strata.exe (the entrypoint) - qw4u/qw4q2/qw4unc all
+resolve to the entrypoint, and only the entrypoint accepts their --pack args - and their merged profiles are
+combined into one -ProfData for strata.exe.  The standalone arm (qw4b) samples strata-q4-lite.exe and becomes
+-SoloProfData.  -Config / -SoloConfig / -StandaloneConfig set them; the defaults are PINNED to qw4u.json
+(UD-Q8_K_XL), qw4q2.json (IQ2_S) and qw4b.json (Balanced), so a collection never silently follows a newer profile.
 
 What it does, in order:
   version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber (both
@@ -41,7 +40,7 @@ What it does, in order:
             long-document turn), read to DONE, then QUIT - the exit is what writes the .profraw.
             -PromptFile '' uses the older four short story prompts; -MaxNew changes the 2000
   merge     pgo_merge.ps1, once per program: the .profraw files -> that program's combined.profdata
-  shape2    build_hip_q4lite.ps1 -Stage 2 -ProfData <main> -SoloProfData <solo>: the optimized pair
+  shape2    build_hip_q4lite.ps1 -Stage 2 -ProfData <entrypoint combined> -SoloProfData <standalone>: the optimized pair
   install   the stage-1 package of that version is removed and the stage-2 build added in its place, AS THE SHAPE'S
             PINNED ENGINE (add_local_shape_build.ps1 -Use): a local package is never picked by itself
             (engine_component.resolve, #5114), so without that pin the optimized pair would sit there unused
@@ -62,6 +61,7 @@ param(
     [int]$BuildNumber = 37,
     [string]$Config = '',        # strata.exe: the launch profile that starts the entrypoint (pinned default: qw4u.json, the UD-Q8_K_XL model)
     [string]$SoloConfig = '',    # second strata.exe arm: launch profile for the entrypoint (pinned default: qw4q2.json, the IQ2_S model; its exe resolves to the entrypoint)
+    [string]$StandaloneConfig = '', # strata-q4-lite.exe: the launch profile that names the standalone program (pinned default: qw4b.json)
     [string]$PromptFile = '',    # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
     [int]$MaxNew = 2000,
@@ -81,8 +81,9 @@ $Src   = Join-Path $RepoRoot 'engine'
 $Shape = 'q4_lite'
 $ShapeLib = Join-Path $StrataRoot "components\shapes\$Shape\engine"
 $ProfileRootQ = Join-Path $ProfileRoot $Shape
-$MainProfileDir = Join-Path $ProfileRootQ 'main'      # strata.exe (q4_lite geometry)
-$SoloProfileDir = Join-Path $ProfileRootQ 'solo'      # strata-q4-lite.exe (standalone)
+$MainProfileDir = Join-Path $ProfileRootQ 'main'      # arm main: strata.exe with qw4u
+$SoloProfileDir = Join-Path $ProfileRootQ 'solo'      # arm solo: strata.exe with qw4q2
+$StandaloneProfileDir = Join-Path $ProfileRootQ 'standalone'  # arm standalone: strata-q4-lite.exe with qw4b
 $Log   = Join-Path $Work "pgo-$Shape-$Stamp.log"
 
 function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
@@ -151,9 +152,10 @@ foreach ($need in @("$Src/CMakeLists.txt", (Join-Path $Src 'src\q4lite\CMakeList
 }
 foreach ($tool in @('cmake','ninja','git','strata')) { if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Fail "no $tool on the PATH" } }
 
-# Pinned presets (user decision 12-08; solo arm -> qw4q2 on 12-16): strata.exe collects with qw4u's UD-Q8_K_XL model, the standalone with
-# qw4q2's IQ2_S model - not "whatever profile is newest", so a collection never drifts.  A missing pinned file
-# falls back to the newest profile of that kind and says so.
+# Pinned presets (user decision 12-08; solo arm -> qw4q2 on 12-16; standalone arm -> qw4b on 12-16): the entrypoint
+# strata.exe collects with qw4u's UD-Q8_K_XL model and qw4q2's IQ2_S model, the standalone strata-q4-lite.exe with
+# qw4b's Balanced .strata model - not "whatever profile is newest", so a collection never drifts.  A missing pinned
+# file falls back to the newest profile of that kind and says so.
 if (-not $Config) {
     $pinned = Join-Path $StrataRoot 'launch\qw4u.json'
     if (Test-Path $pinned) { $Config = $pinned; Say "config         : pinned qw4u.json (strata.exe, the UD-Q8_K_XL model)" }
@@ -161,29 +163,39 @@ if (-not $Config) {
 }
 if (-not $SoloConfig) {
     $pinned = Join-Path $StrataRoot 'launch\qw4q2.json'
-    if (Test-Path $pinned) { $SoloConfig = $pinned; Say "solo config    : pinned qw4q2.json (strata-q4-lite.exe, the IQ2_S model)" }
-    else { $SoloConfig = Find-ShapeProfile -Standalone; Say "WARN         : qw4q2.json not found - using the newest standalone profile: $SoloConfig" }
+    if (Test-Path $pinned) { $SoloConfig = $pinned; Say "solo config    : pinned qw4q2.json (strata.exe, the IQ2_S model)" }
+    else { $SoloConfig = Find-ShapeProfile; Say "WARN         : qw4q2.json not found - using the newest entrypoint profile: $SoloConfig" }
 }
-foreach ($c in @($Config, $SoloConfig)) { if ($c -and -not (Test-Path $c)) { Fail "no launch profile at $c" } }
-if (-not $Config -and -not $SoloConfig) {
+if (-not $StandaloneConfig) {
+    $pinned = Join-Path $StrataRoot 'launch\qw4b.json'
+    if (Test-Path $pinned) { $StandaloneConfig = $pinned; Say "standalone cfg : pinned qw4b.json (strata-q4-lite.exe, the Balanced model)" }
+    else { $StandaloneConfig = Find-ShapeProfile -Standalone; Say "WARN         : qw4b.json not found - using the newest standalone profile: $StandaloneConfig" }
+}
+foreach ($c in @($Config, $SoloConfig, $StandaloneConfig)) { if ($c -and -not (Test-Path $c)) { Fail "no launch profile at $c" } }
+if (-not $Config -and -not $SoloConfig -and -not $StandaloneConfig) {
     Fail @"
 no launch profile of a $Shape model was found under $StrataRoot\launch.
-  strata.exe         is started by "exe": "component:strata-q4-lite"                 - pass -Config
-  strata-q4-lite.exe is started by "exe": "component:strata-q4-lite/strata-q4-lite" - pass -SoloConfig
+  strata.exe         is started by "exe": "component:strata-q4-lite"                 - pass -Config / -SoloConfig
+  strata-q4-lite.exe is started by "exe": "component:strata-q4-lite/strata-q4-lite" - pass -StandaloneConfig
 Set one up with `strata launch --family qwen --model <the model>, or name an existing profile of each kind.
 "@
 }
 
-# One arm per program.  A missing profile leaves that arm without a collection, and its program is built without PGO.
+# Three arms.  main (qw4u) and solo (qw4q2) both sample the entrypoint strata.exe and are merged into one -ProfData;
+# standalone (qw4b) samples strata-q4-lite.exe and becomes -SoloProfData.  A missing profile leaves that arm without
+# a collection, and its program is built without PGO.
 # pgo_merge.ps1 (-ProfileDir <Run>) writes combined.profdata INSIDE that folder, so the file to hand to stage 2 is
 # <Run>\combined.profdata - not one level up, where nothing is written.
 $mainRun = Join-Path $MainProfileDir 'agent-run'
 $soloRun = Join-Path $SoloProfileDir 'agent-run'
+$standaloneRun = Join-Path $StandaloneProfileDir 'agent-run'
 $arms = @(
     [pscustomobject]@{ Name = 'main'; Program = 'strata.exe';         Config = $Config;
                        Dir = $MainProfileDir; Run = $mainRun; ProfData = (Join-Path $mainRun 'combined.profdata') },
     [pscustomobject]@{ Name = 'solo'; Program = 'strata.exe'; Config = $SoloConfig;
-                       Dir = $SoloProfileDir; Run = $soloRun; ProfData = (Join-Path $soloRun 'combined.profdata') }
+                       Dir = $SoloProfileDir; Run = $soloRun; ProfData = (Join-Path $soloRun 'combined.profdata') },
+    [pscustomobject]@{ Name = 'standalone'; Program = 'strata-q4-lite.exe'; Config = $StandaloneConfig;
+                       Dir = $StandaloneProfileDir; Run = $standaloneRun; ProfData = (Join-Path $standaloneRun 'combined.profdata') }
 )
 
 $ctrl = $ControlDir
@@ -246,7 +258,7 @@ function RunStep([string]$name, [string]$file, [array]$argv) {
 
 # ---------- 2. stage 1: both programs instrumented, one profile directory each ----------
 if (Want 'shape1') {
-    $code = RunStep 'shape1' "$PSScriptRoot/build_hip_q4lite.ps1" @('-Stage', '1', '-ProfileDir', $MainProfileDir, '-SoloProfileDir', $SoloProfileDir)
+    $code = RunStep 'shape1' "$PSScriptRoot/build_hip_q4lite.ps1" @('-Stage', '1', '-ProfileDir', $MainProfileDir, '-SoloProfileDir', $StandaloneProfileDir)
     if ($code -ne 0) { Fail "stage 1 failed (exit $code)" }
 }
 
@@ -307,12 +319,13 @@ if (Want 'merge') {
         if ($code -ne 0) { Fail "merge of $($a.Program) failed (exit $code)" }
         if (-not (Test-Path $a.ProfData)) { Fail "merge wrote no $($a.ProfData)" }
     }
-    # Both arms now sample strata.exe: combine their merged profiles into the one -ProfData the strata.exe build reads.
-    $pds = @($arms | Where-Object { $_.Config -and (Test-Path $_.ProfData) } | ForEach-Object { $_.ProfData })
-    if ($pds.Count -gt 1) {
+    # The entrypoint arms (main qw4u + solo qw4q2) both sample strata.exe: combine their merged profiles into the one
+    # -ProfData the strata.exe build reads.  The standalone arm (qw4b) keeps its own profile for -SoloProfData.
+    $entryPds = @($arms | Where-Object { $_.Config -and $_.Program -eq 'strata.exe' -and (Test-Path $_.ProfData) } | ForEach-Object { $_.ProfData })
+    if ($entryPds.Count -gt 1) {
         $combined = Join-Path $MainProfileDir 'agent-run\strata-combined.profdata'
         $tool = Join-Path $env:ROCM_ROOT 'lib/llvm/bin/llvm-profdata.exe'
-        & $tool merge -sparse "-output=$combined" @pds 2>&1 | ForEach-Object { Write-Host "    $_" }
+        & $tool merge -sparse "-output=$combined" @entryPds 2>&1 | ForEach-Object { Write-Host "    $_" }
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $combined)) { Fail "merging the arms' profiles for strata.exe failed" }
         Say "combined profile for strata.exe : $combined"
     }
@@ -335,12 +348,13 @@ if (Want 'shape2') {
             }
         }
     }
-    $argv = @('-Stage', '2', '-ProfileDir', $MainProfileDir, '-SoloProfileDir', $SoloProfileDir)
+    $argv = @('-Stage', '2', '-ProfileDir', $MainProfileDir, '-SoloProfileDir', $StandaloneProfileDir)
     $mainPd = @($arms | Where-Object { $_.Name -eq 'main' })[0].ProfData
     $strataPd = Join-Path $MainProfileDir 'agent-run\strata-combined.profdata'
     $usePd = if (Test-Path $strataPd) { $strataPd } elseif ($Config -and (Test-Path $mainPd)) { $mainPd } else { $null }
     if ($usePd) { $argv += @('-ProfData', $usePd) }
-    # the standalone strata-q4-lite.exe has no collection arm here: leave -SoloProfData out (built without PGO)
+    $standaloneArm = @($arms | Where-Object { $_.Name -eq 'standalone' })[0]
+    if ($standaloneArm.Config -and (Test-Path $standaloneArm.ProfData)) { $argv += @('-SoloProfData', $standaloneArm.ProfData) }
     $code = RunStep 'shape2' "$PSScriptRoot/build_hip_q4lite.ps1" $argv
     if ($code -ne 0) { Fail "stage 2 failed (exit $code) - the stage-1 package is still installed" }
 }
@@ -372,7 +386,7 @@ if (Want 'install') {
 
 if ($RestartServe) {
     if (-not $Preset) {
-        $p = if ($Config) { $Config } else { $SoloConfig }
+        $p = if ($Config) { $Config } elseif ($SoloConfig) { $SoloConfig } else { $StandaloneConfig }
         $Preset = [System.IO.Path]::GetFileNameWithoutExtension($p)
     }
     Say "restarting preset '$Preset' on the engine package in use"
@@ -386,6 +400,6 @@ foreach ($a in $arms) { Say ("profile {0,-15}: {1}" -f $a.Program, $(if (Test-Pa
 Say "stage-2 (optimized)   : $Work\build-hip-q4lite\strata-q4-lite.exe  +  $Work\build-hip-q4lite-main\strata.exe"
 Say "shape engine slot     : $PkgDir"
 Say "use it                : strata launch --preset $(if ($Preset) { $Preset } else { '<the model''s preset>' }) --yes --no-tui --restart   (stops serving first)"
-Say "measure it            : $Py $Work\pgo_agent_probe.py --exe $PkgDir\strata-q4-lite.exe --config $SoloConfig --expect-no-profiles --profile-dir $SoloProfileDir\measure"
+Say "measure it            : $Py $Work\pgo_agent_probe.py --exe $PkgDir\strata-q4-lite.exe --config $StandaloneConfig --expect-no-profiles --profile-dir $StandaloneProfileDir\measure"
 Say "log                   : $Log"
 exit 0
