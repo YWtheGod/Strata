@@ -19,13 +19,14 @@ config - measured on this machine 12-06:
                                Its process is …\0.1.74-…-hip-rdna3\strata.exe and its log carries the Strata engine's
                                lines ("strata serve: checkpoint pool: …").
   <package>\strata-q4-lite.exe  the standalone program.  "exe": "component:strata-q4-lite/strata-q4-lite" names it -
-                               qw4q2 here (the GSQ-RCO IQ2_S model, --ple-gguf from the UD-Q6_K_XL pack, 256K, int8 K/V; its exe resolves to the entrypoint, but collection takes only its args).
+                               qw4b here.  It has no collection arm any more (solo now samples qw4q2 on the
+                               entrypoint) and is built without PGO.
 
-So the collection runs twice: once on strata.exe with qw4u's model and arguments, once on strata-q4-lite.exe with
-qw4q2's.  Each profile is then used for that program only.  -Config / -SoloConfig set them; the defaults are PINNED
-to qw4u.json (strata.exe, the UD-Q8_K_XL model) and qw4q2.json (strata-q4-lite.exe, the IQ2_S model), so a
-collection never silently follows a newer profile.  A profile that cannot be found for a program leaves that
-program built without PGO (the other one still gets its own), and says so.
+Both collection arms now sample strata.exe (the entrypoint): the main arm with qw4u's args, the solo arm with
+qw4q2's (qw4u/qw4q2/qw4unc all resolve to the entrypoint, and only the entrypoint accepts their --pack args).
+The two merged profiles are combined into one -ProfData for strata.exe.  -Config / -SoloConfig set them; the
+defaults are PINNED to qw4u.json (UD-Q8_K_XL) and qw4q2.json (IQ2_S), so a collection never silently follows a
+newer profile.
 
 What it does, in order:
   version   engine/CMakeLists.txt keeps its first three version numbers, the fourth becomes -BuildNumber (both
@@ -60,7 +61,7 @@ measurement: the optimization only pays off after you have checked it on your ow
 param(
     [int]$BuildNumber = 37,
     [string]$Config = '',        # strata.exe: the launch profile that starts the entrypoint (pinned default: qw4u.json, the UD-Q8_K_XL model)
-    [string]$SoloConfig = '',    # strata-q4-lite.exe: the launch profile that names the program (pinned default: qw4q2.json, the IQ2_S model)
+    [string]$SoloConfig = '',    # second strata.exe arm: launch profile for the entrypoint (pinned default: qw4q2.json, the IQ2_S model; its exe resolves to the entrypoint)
     [string]$PromptFile = '',    # the collection is ONE request whose prompt is this whole file
     [string[]]$Prompts = @('请创作一个爱情故事','请创作一个鬼故事','请创作一个武侠故事','请写一段产品介绍文案'),
     [int]$MaxNew = 2000,
@@ -181,7 +182,7 @@ $soloRun = Join-Path $SoloProfileDir 'agent-run'
 $arms = @(
     [pscustomobject]@{ Name = 'main'; Program = 'strata.exe';         Config = $Config;
                        Dir = $MainProfileDir; Run = $mainRun; ProfData = (Join-Path $mainRun 'combined.profdata') },
-    [pscustomobject]@{ Name = 'solo'; Program = 'strata-q4-lite.exe'; Config = $SoloConfig;
+    [pscustomobject]@{ Name = 'solo'; Program = 'strata.exe'; Config = $SoloConfig;
                        Dir = $SoloProfileDir; Run = $soloRun; ProfData = (Join-Path $soloRun 'combined.profdata') }
 )
 
@@ -306,6 +307,15 @@ if (Want 'merge') {
         if ($code -ne 0) { Fail "merge of $($a.Program) failed (exit $code)" }
         if (-not (Test-Path $a.ProfData)) { Fail "merge wrote no $($a.ProfData)" }
     }
+    # Both arms now sample strata.exe: combine their merged profiles into the one -ProfData the strata.exe build reads.
+    $pds = @($arms | Where-Object { $_.Config -and (Test-Path $_.ProfData) } | ForEach-Object { $_.ProfData })
+    if ($pds.Count -gt 1) {
+        $combined = Join-Path $MainProfileDir 'agent-run\strata-combined.profdata'
+        $tool = Join-Path $env:ROCM_ROOT 'lib/llvm/bin/llvm-profdata.exe'
+        & $tool merge -sparse "-output=$combined" @pds 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $combined)) { Fail "merging the arms' profiles for strata.exe failed" }
+        Say "combined profile for strata.exe : $combined"
+    }
 }
 if (Want 'shape2') {
     if (-not $IgnoreSourceDrift) {
@@ -327,9 +337,10 @@ if (Want 'shape2') {
     }
     $argv = @('-Stage', '2', '-ProfileDir', $MainProfileDir, '-SoloProfileDir', $SoloProfileDir)
     $mainPd = @($arms | Where-Object { $_.Name -eq 'main' })[0].ProfData
-    $soloPd = @($arms | Where-Object { $_.Name -eq 'solo' })[0].ProfData
-    if ($Config -and (Test-Path $mainPd)) { $argv += @('-ProfData', $mainPd) }
-    if ($SoloConfig -and (Test-Path $soloPd)) { $argv += @('-SoloProfData', $soloPd) }
+    $strataPd = Join-Path $MainProfileDir 'agent-run\strata-combined.profdata'
+    $usePd = if (Test-Path $strataPd) { $strataPd } elseif ($Config -and (Test-Path $mainPd)) { $mainPd } else { $null }
+    if ($usePd) { $argv += @('-ProfData', $usePd) }
+    # the standalone strata-q4-lite.exe has no collection arm here: leave -SoloProfData out (built without PGO)
     $code = RunStep 'shape2' "$PSScriptRoot/build_hip_q4lite.ps1" $argv
     if ($code -ne 0) { Fail "stage 2 failed (exit $code) - the stage-1 package is still installed" }
 }

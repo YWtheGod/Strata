@@ -23,13 +23,14 @@ Flags are the hardware-tuned set of the Strata engine's arms (build_hip_pgo{1,2}
 ROCm SDK, -march=znver4 -mtune=znver4 -O3 -DNDEBUG -funroll-loops, gfx1101, STRATA_NATIVE_EXPERTS=ON.  Device code is
 never instrumented: only the host C/C++ flags carry the profile flag, so the fatbin stays byte-identical.
 
-Profile data.  The two programs are profiled separately, because each one is started by a different run config: the
-main engine by "exe": "component:strata-q4-lite" (the component's entrypoint - measured 12-06: the qw4u profile, which
-serves the Qwen4-35B-A3B UD-Q8_K_XL GGUF pack), and the standalone by "exe":
-"component:strata-q4-lite/strata-q4-lite" (qw4b is the example that names it; the solo collection arm now samples qw4q2's IQ2_S args on this program - qw4q2's own exe resolves to the entrypoint, but collection takes only args).  So there are two profile
-folders (-ProfileDir / -SoloProfileDir) and two merged profiles (-ProfData / -SoloProfData):
+Profile data.  The two programs can be profiled separately (-ProfileDir / -SoloProfileDir and -ProfData /
+-SoloProfData): the main engine by "exe": "component:strata-q4-lite" (the component's entrypoint - qw4u), and the
+standalone by "exe": "component:strata-q4-lite/strata-q4-lite" (qw4b).  pgo_q4lite.ps1's two collection arms now
+both sample the entrypoint strata.exe (qw4u and qw4q2; qw4q2's exe resolves to the entrypoint and only it accepts
+its --pack args), combine the two profiles and pass one -ProfData; -SoloProfData is left out, so the standalone is
+built without PGO.
   -Stage 1 -ProfileDir <main> -SoloProfileDir <solo>          instrumented pair
-  -Stage 2 -ProfData <main>/combined.profdata -SoloProfData <solo>/combined.profdata
+  -Stage 2 -ProfData <main>/combined.profdata [-SoloProfData <solo>/combined.profdata]
 A profile collected from the Flash-Next engine describes neither program, and one program's profile does not describe
 the other - do not point either at another tree's combined.profdata.
 

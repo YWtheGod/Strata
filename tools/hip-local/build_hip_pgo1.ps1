@@ -30,6 +30,10 @@ $ErrorActionPreference = 'Continue'
 $VS   = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 # ROCM_ROOT is set by paths.ps1
 $ROCM = $env:ROCM_ROOT
+# CMake writes the HIP toolchain paths into CMakeHIPCompiler.cmake as CMake string literals;
+# a Windows backslash path there is parsed by CMake escapes (e.g. C:\Users -> invalid \U) when the
+# build tree is configured fresh. Hand CMake forward-slash paths.
+$ROCMF = $ROCM -replace '\\', '/'
 $SRC  = (Join-Path $RepoRoot 'engine')
 $BIN  = (Join-Path $Work 'build-hip-pgo1')
 
@@ -72,7 +76,7 @@ $base  = "-O3 -DNDEBUG $archFlag -funroll-loops -fno-math-errno"
 # atomic: the engine runs several host threads, plain counter updates would race.
 $pgGen = "-fprofile-generate=$ProfileDir -fprofile-update=atomic"
 $hostF = "$base $pgGen"
-$hipF  = "--rocm-path=$ROCM --rocm-device-lib-path=$ROCM/lib/llvm/amdgcn/bitcode $base"
+$hipF  = "--rocm-path=$ROCMF --rocm-device-lib-path=$ROCMF/lib/llvm/amdgcn/bitcode $base"
 
 Write-Output "CXX flags  : $hostF"
 Write-Output "HIP flags  : $hipF"
@@ -80,11 +84,11 @@ Write-Output "profiles to: $ProfileDir"
 
 & cmake -G Ninja -S $SRC -B $BIN `
     -DCMAKE_BUILD_TYPE=Release `
-    "-DCMAKE_C_COMPILER=$ROCM/lib/llvm/bin/clang.exe" `
-    "-DCMAKE_CXX_COMPILER=$ROCM/lib/llvm/bin/clang++.exe" `
-    "-DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++.exe" `
-    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCM" `
-    "-DCMAKE_PREFIX_PATH=$ROCM" `
+    "-DCMAKE_C_COMPILER=$ROCMF/lib/llvm/bin/clang.exe" `
+    "-DCMAKE_CXX_COMPILER=$ROCMF/lib/llvm/bin/clang++.exe" `
+    "-DCMAKE_HIP_COMPILER=$ROCMF/lib/llvm/bin/clang++.exe" `
+    "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$ROCMF" `
+    "-DCMAKE_PREFIX_PATH=$ROCMF" `
     "-DCMAKE_HIP_ARCHITECTURES=gfx1101" `
     -DSTRATA_ENABLE_HIP=ON `
     -DSTRATA_ENABLE_CUDA=OFF `
