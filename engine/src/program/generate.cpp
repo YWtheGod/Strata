@@ -27586,6 +27586,17 @@ int main(int argc, char** argv) {
                 }
             }
             static bool think_guard_said = false;
+            static bool think_active_said = false;
+            if (o.think_temp > 0.0f && think_span && !think_active_said) {   // once per engine, so the log shows the switch is live
+                think_active_said = true;
+                char tt[96];
+                if (o.think_filters)
+                    std::snprintf(tt, sizeof tt, "%g, %g, %d", (double) o.think_temp, (double) o.think_top_p, o.think_top_k);
+                else
+                    std::snprintf(tt, sizeof tt, "%g", (double) o.think_temp);
+                std::fprintf(stderr, "strata serve: --think-temp %s is applied while a <think> ... </think> span is "
+                                     "open, and the request's own sampling returns when it closes\n", tt);
+            }
             if (o.think_temp > 0.0f && !think_span && !think_guard_said) {
                 think_guard_said = true;
                 std::fprintf(stderr, "strata serve: --think-temp %g is not applied to this request: it asked for greedy"
