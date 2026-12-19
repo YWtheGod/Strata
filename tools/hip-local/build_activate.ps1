@@ -307,10 +307,13 @@ function ExtractControlFromTag {
         return $null
     }
     # 4. the target: the installed official copied whole - interpreter, wheels, data, and the folders terminal/ has no
-    #    counterpart for (docs, metal, third_party, python) - then the tag's terminal/ over it, replace-only: a file
-    #    is taken when the payload already carries one, exactly the rule package_control_local.py's --repo-terminal
-    #    overlay uses.  (Between 7f7dda380 and v0.2.29 the tag deletes nothing under terminal/, so replace-only is
-    #    faithful for this pair; step 5 covers deletions a later merge may carry.)
+    #    counterpart for (docs, metal, third_party, python) - then the tag's terminal/ over it: same-name files are
+    #    replaced, files the payload does not carry are ADDED (the tag's terminal/ is the whole application layer of
+    #    the wanted version; v0.2.34 added serve/hip_graph_env.py, hip_card_repair.py, kqp_default.py and a
+    #    replace-only overlay left them out, so the server could not import hip_graph_env).  Tests, fixtures and
+    #    bytecode are skipped.  Step 5 removes files the tag deleted since the wheels base was cut.
+    #    (package_control_local.py's --repo-terminal overlay is still replace-only on the payload, which is fine:
+    #    the payload already carries every official file, new ones included.)
     if (Test-Path $target) {
         Get-ChildItem $target -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Attributes = 'Normal' } catch { } }
         Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
@@ -322,7 +325,7 @@ function ExtractControlFromTag {
     }
     Copy-Item $WheelBase.FullName $target -Recurse
     $srcTerm = Join-Path $tmp 'terminal'
-    $replaced = 0; $noCounterpart = 0
+    $replaced = 0; $added = 0; $noCounterpart = 0
     Get-ChildItem $srcTerm -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($srcTerm.Length + 1)
         $parts = $rel -split '\\'
@@ -330,7 +333,16 @@ function ExtractControlFromTag {
         if ($parts[0] -eq 'tests') { return }
         if ($_.Name -like 'test_*' -or $_.Name -eq '.DS_Store' -or $_.Extension -eq '.pyc' -or $_.Extension -eq '.dmp') { return }
         $dstFile = Join-Path $target $rel
-        if (Test-Path $dstFile) { Copy-Item $_.FullName $dstFile -Force; $replaced++ } else { $noCounterpart++ }
+        if (Test-Path $dstFile) { Copy-Item $_.FullName $dstFile -Force; $replaced++ }
+        else {
+            # A file the release ADDED since the wheels base was cut.  Leaving it out is not "left official": the
+            # tag's terminal/ is the application layer of the wanted version, and a new module it imports (for
+            # example serve/hip_graph_env.py, added between v0.2.33 and v0.2.34) must exist or the server will not
+            # import (2026-12-19: 0.1.84 extracted replace-only lost hip_graph_env / hip_card_repair / kqp_default).
+            $dir = Split-Path -Parent $dstFile
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            Copy-Item $_.FullName $dstFile -Force; $added++
+        }
     }
     # 5. files the tag removed since the wheels base was cut: replace-only alone would leave them stale in the
     #    extracted base.  Only when the base's COMMIT is an ancestor of the tag - otherwise the diff is not about
@@ -393,7 +405,7 @@ function ExtractControlFromTag {
         Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
         return $null
     }
-    Say ("extract        : {0} ready - {1} application files replaced from {2}, {3} left official with no counterpart, {4} stale file(s) removed by the tag, {5} stale pyc dropped" -f $Ver, $replaced, $Tag, $noCounterpart, $removed, $pycDropped)
+    Say ("extract        : {0} ready - {1} application files replaced from {2}, {3} added, {4} left official with no counterpart, {5} stale file(s) removed by the tag, {6} stale pyc dropped" -f $Ver, $replaced, $Tag, $added, $noCounterpart, $removed, $pycDropped)
     return (Get-Item $target)
 }
 function ProcessesUnder([string]$folder) {
