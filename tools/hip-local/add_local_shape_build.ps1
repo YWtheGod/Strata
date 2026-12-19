@@ -331,7 +331,7 @@ if want_solo:
     ok2, why2 = se.check_program(solo, 'strata-q4-lite', env=env)
     print(f"extra prog : {solo} {'ok' if ok2 else 'FAIL'} {why2}")
 else:
-    held = [f.path for f in c.files if str(f.path).lower().startswith("strata-q4-lite")]
+    held = [f[0] for f in c.files if str(f[0]).lower().startswith("strata-q4-lite")]   # c.files items are (rel_path, sha256, bytes) tuples
     print(f"extra prog : none (0.2.34: every Qwen4 build runs on the entrypoint){'  FAIL still in the package: ' + ', '.join(held) if held else ''}")
     ok2 = not held
 # What a start would actually pick: the pin (a local build) or the newest official package.

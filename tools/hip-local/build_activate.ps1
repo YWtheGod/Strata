@@ -111,8 +111,8 @@ function VersionLine {
 function Fail([string]$m) {
     Say "STOP: $m"
     if ($SourceBefore -and (VersionLine) -ne $SourceBefore) {
-        Say ("source version : the build's number is in engine/CMakeLists.txt ('{0}') for this run's package name - " +
-             "'git checkout -- engine/CMakeLists.txt' before you commit or run tools/check" -f (VersionLine))
+        Say (("source version : the build's number is in engine/CMakeLists.txt ('{0}') for this run's package name - " +
+              "'git checkout -- engine/CMakeLists.txt' before you commit or run tools/check") -f (VersionLine))
     }
     Say "log: $Log"; exit 1
 }
