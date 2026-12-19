@@ -49,17 +49,20 @@ param(
     # install - pgo_q4lite.ps1) after the Strata engine's. -ShapeFrom / -ShapeConfig are handed to that script.
     [ValidateSet('', 'q4_lite')][string]$Shape = '',
     [string]$ShapeFrom = '',
-    [string]$ShapeConfig = '',        # strata.exe:        the launch profile that starts the entrypoint (qw4u here)
-    [string]$ShapeSoloConfig = ''     # strata-q4-lite.exe: the launch profile that names the program (qw4q2 here)
+    [string]$ShapeConfig = '',        # strata.exe arm 1: the launch profile for the entrypoint (qw4q2 here)
+    [string]$ShapeSoloConfig = ''     # strata.exe arm 2: the second launch profile for the entrypoint (qw4u here)
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
 # The Strata engine is built flash_next (STRATA_GEOMETRY unset), so ITS collection profile must be a flash_next
-# one ($RunCfg, q38 here - the profile this machine serves with, so the profile lands on the code paths the
-# service actually runs): a q4_lite-geometry profile (qw4u) names a model the flash_next engine refuses at
-# load (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).  The q4_lite engine collects with
-# qw4u in pgo_q4lite.ps1, which auto-selects that profile - the two engines never share a collection profile.
-if (-not $Config) { $Config = $RunCfg }
-$Preset = [System.IO.Path]::GetFileNameWithoutExtension($Config)
+# one: paths.ps1's $CollectCfg, the first of qw38 / qw4q2 / qw4u whose model fits (qw38 here - the DSH-tuned
+# Qwen3.8-Flash-Next IQ3_S setup).  A q4_lite-geometry profile (qw4u, arch qwen4exp_q4_lite) names a model the
+# flash_next engine refuses at load (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).
+# The q4_lite engine collects with qw4q2 and qw4u in pgo_q4lite.ps1: the two engines never share a collection profile.
+# -Config names another profile; $RunCfg (what this machine serves) is only what -RestartServe brings back.
+if (-not $Config) { $Config = $CollectCfg }
+$Preset = [System.IO.Path]::GetFileNameWithoutExtension($Config)                  # collected with
+$ServePreset = [System.IO.Path]::GetFileNameWithoutExtension($RunCfg)             # served again
+if ($PSBoundParameters.ContainsKey('Config')) { $ServePreset = $Preset }
 
 $ErrorActionPreference = 'Continue'
 $Root  = $Work
@@ -74,15 +77,15 @@ function Say([string]$m) { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m;
 function Fail([string]$m) { Say "STOP: $m"; Say "log: $Log"; exit 1 }
 
 # The collection profile must match the engine this pass builds: the Strata engine is flash_next geometry, so a
-# q4_lite-geometry profile (qw4u, arch qwen4exp_q4_lite) names a model the flash_next engine refuses at load
+# q4_lite-geometry profile (qw4q2 / qw4u, arch qwen4exp_q4_lite) names a model the flash_next engine refuses at load
 # (strata::geometry_unsupported, engine/include/strata/core/geometry.hpp).  Caught here, before the 40-minute
-# stage 1, not in the middle of the collection.  The q4_lite engine collects with qw4u in pgo_q4lite.ps1, which
-# selects that profile itself - the two engines never share a collection profile.
+# stage 1, not in the middle of the collection.  The q4_lite engine collects with qw4q2 and qw4u in pgo_q4lite.ps1,
+# which selects those profiles itself - the two engines never share a collection profile.
 if ($Config -and (Test-Path $Config)) {
     try {
         $cfgArch = [string](Get-Content $Config -Raw | ConvertFrom-Json).arch
         if ($cfgArch -like 'qwen4exp_q4*') {
-            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (q38); the q4_lite engine collects with qw4u (main arm) and qw4q2 (solo arm), which pgo_q4lite.ps1 pins itself)"
+            Fail "collection profile '$Config' is a q4_lite-geometry profile ($cfgArch) but this pass builds the flash_next Strata engine, which refuses that model at load. Collect the Strata engine with a flash_next profile (qw38); the q4_lite engine collects with qw4q2 (first arm) and qw4u (second), which pgo_q4lite.ps1 pins itself)"
         }
     } catch { }
 }
@@ -404,8 +407,8 @@ if ($RestartServe) {
     # The launcher, not a hand-built server.py command line: the preset carries the host, the port,
     # the access rules and the tuning this machine was set up with, and it starts the engine that is
     # pinned. To serve the new arm, activate it first (strata components use $Pkg --family qwen) and then restart.
-    Say "restarting serving on preset $Preset with the engine currently in use"
-    & strata launch --preset $Preset --yes --no-tui --output json 2>&1 | ForEach-Object { "    $_" }
+    Say "restarting serving on preset $ServePreset with the engine currently in use"
+    & strata launch --preset $ServePreset --yes --no-tui --output json 2>&1 | ForEach-Object { "    $_" }
     Say "  the model load takes ~17 min: watch it with  strata launch --status"
 }
 

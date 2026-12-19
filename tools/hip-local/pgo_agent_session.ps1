@@ -37,7 +37,10 @@ param(
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
 if (-not $Root) { $Root = $Work }
-if (-not $Cfg) { $Cfg = $RunCfg }
+# The profile this arm serves and collects with: paths.ps1's $CollectCfg (qw38 first of qw38 / qw4q2 / qw4u, and only
+# the ones whose model the Strata engine can load).  $RunCfg is what the machine happens to serve; a collection takes
+# the fitting one, and $CollectCfg falls back to $RunCfg when nothing fits.
+if (-not $Cfg) { $Cfg = $CollectCfg }
 
 $ErrorActionPreference = 'Continue'
 

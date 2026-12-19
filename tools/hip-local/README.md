@@ -78,11 +78,29 @@ turn costs; four 13-token stories only ever described the decode loop's first st
   `-MaxNew 512` to reproduce the old run exactly).
 - The probe reports the prompt as `19000 chars, 14309 tokens` before it starts, and refuses a missing file
   before anything is stopped.
-- Both shape programs get the same document, each with its own launch profile, so `pgo_q4lite.ps1` collects
-  the same load twice (qw4u's `strata.exe`, then qw4q2's `strata-q4-lite.exe`).
+- The shape pass gets the same document twice, once per q4_lite launch profile, in the order `paths.ps1`'s
+  `$CollectPref` gives (qw4q2 first, then qw4u — see "Which model the profiles are collected on"). Since 0.2.34
+  both serve the same program, so the two arms differ in the model and the arguments, not in the exe.
 
 One PowerShell trap cost a whole run: `-output=$Out` on `llvm-profdata` is split into tokens, the tool
 exits 0 and writes no file. Pass it as one quoted argument.
+
+### Which model the profiles are collected on
+
+`paths.ps1` decides the model, in this order (owner's choice 2026-12-19): **qw38, then qw4q2, then qw4u** — each one
+only where its model fits the engine the pass builds.
+
+| variable | holds | used by |
+| --- | --- | --- |
+| `$CollectCfg` | the first profile whose model the Strata engine can load (here `qw38.json`, the IQ3_S Flash-Next setup) | `pgo_full_build.ps1` / `pgo_collect.ps1` / `pgo_agent_session.ps1` as the default `-Config` |
+| `$CollectShapeCfgs` | the q4_lite profiles of the same order (`qw4q2.json`, then `qw4u.json`) | `pgo_q4lite.ps1` as its two collection arms |
+
+A profile is taken for the Strata engine when its `arch` is **not** `qwen4exp_q4_*`: the Strata engine is compiled at
+the flash_next geometry and refuses a q4_lite model at load (`strata::geometry_unsupported`), which is why qw4q2 and
+qw4u are not offered to it. The shape engine takes the other end. Where the model fits, qw38's arguments win: they
+are the ones this machine's serving actually uses (`--vram-reserve-mib 1024`, `--resident-budget-gib 38`, the
+conversation-cache guards — see the qw38 preset). `$RunCfg` and `$Preset` are untouched by all this: which preset the
+machine serves, and which one a build brings back, stay as they were. `-Config <file>` overrides any single pass.
 
 ## One command: build, deploy, activate, serve
 
@@ -171,17 +189,36 @@ first run of `build_activate.ps1 -From activate` after both builds had landed.
 
 A Qwen4 model of the `q4_lite` shape is **not** served by the Strata engine: it has an engine component of its own,
 `strata-q4-lite`, installed beside it and never inside it
-(`terminal/strata_control/shape_engine.py`):
+(`terminal/strata_control/shape_engine.py`). Since 0.2.34 that component carries **one program**:
 
 ```
 %LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine\<version>-<platform>-<backend>[-<variant>]\
-    strata.exe            the engine at the q4_lite geometry — the manifest's entrypoint; `--geometry` must answer q4_lite
-    strata-q4-lite.exe    the standalone program (engine/src/q4lite) — what the run config names
+    strata.exe            the Strata engine at the q4_lite geometry — the manifest's entrypoint; `--geometry` must
+                          answer q4_lite, and every Qwen4 build runs on it (`qwen4_family.GGUF_PROGRAM = "strata"`)
     rocm\  rocblas\library\  hipblaslt\library\  tuning\  licenses\     the GEMM data and runtime (not in add-build)
     engine-component.json  id strata-q4-lite, "shape": "q4_lite", the file hashes
 ```
 
-That pair is what the official `0.1.74-windows-x86_64-hip-rdna3` package is (measured here: `BUILD.json` source
+It used to carry a second program beside it, `strata-q4-lite.exe` (built from `engine/src/q4lite` with
+`-DQ4LITE_HIP=ON`), which a run config could name directly (`"exe": "component:strata-q4-lite/strata-q4-lite"`). The
+0.2.34 one-engine decision removed it, the AMD cards included — owner 2026-12-16: *"remove the lite engine, transition
+all from lite engine to the main one"*. In the code: `package_engine.Q4LITE_PACKAGE_BACKENDS` is empty, a q4_lite
+package that names the program is refused, and a saved run config that still names it is moved to the entrypoint
+before the start (`qwen4_family`). Measured here: the 0.1.83 shape package these scripts were built on still listed
+`strata-q4-lite.exe` (31,440,384 bytes); the official 0.1.84 rdna3 shape package is `strata` plus the picture readers
+and the ROCm runtime. `-Standalone` in `build_hip_q4lite.ps1` and `add_local_shape_build.ps1` builds and installs the
+old program anyway, in its own build folder with its own profile, for a run against an older package; without it, a
+base that still holds the file loses it — file and manifest entry both.
+
+What the switch means for this machine's card (`docs/QWEN4_35B.md`, read 12-19): on AMD the main route covers **every**
+card class since 0.2.34 — 0.2.33 moved only the gated classes (gfx12, gfx11 with gfx1151, gfx103) and left the rest,
+several requests, and `STRATA_QWEN4_ON_MAIN=0` on the old program; that switch is retired and no code reads it. The
+default on AMD is one request at a time (`MAIN_PARALLEL_DEFAULT_ONE`), and `--batch N` asks for more. An **official**
+HIP shape package must name a `MIN_RUNTIME` (0.1.84 — `tools/packaging/build_hip_linux.sh` aborts a `SHAPE=q4_lite`
+package without one), so a Control older than 0.1.84 keeps its older package; a local package writes no floor
+(`min_runtime: null`) because the pin, not the floor, is what selects it here.
+
+That older pair is what the official `0.1.74-windows-x86_64-hip-rdna3` package is (measured here: `BUILD.json` source
 `release 0.2.26 766fd0920035`, rocm 10.2.0, hipblaslt 100500, archs gfx1100/1101/1102/1151, 1057 files / 615 MB;
 `strata --geometry` = q4_lite, `strata-q4-lite --version` = `strata-q4-lite 0.1.74`; the picture readers are
 `strata-vision.exe` + `strata-vision-hip.exe`, and the manifest is signed). An **official** package needs no pin:
@@ -190,9 +227,9 @@ the newest installed official package is what a start resolves. An engine built 
 
 | script | what it does |
 | --- | --- |
-| `build_hip_q4lite.ps1` | both programs, HIP/gfx1101, `-Stage 0` (plain) / `1` (`-fprofile-generate`) / `2` (`-fprofile-use`); refuses unless `strata --geometry` says q4_lite and both report the same version |
-| `add_local_shape_build.ps1` | copies an installed **official** package of the shape as the base, replaces the two programs and `BUILD.json`, rewrites the manifest (`version`, `local: true`, no signature, the archs built) and re-hashes every file; then runs the start check (`verify(full=True)` + `geometry` + `strata-q4-lite --version`) from the Control's own python. `-Use` pins it; `-Unpin` releases the pin |
-| `pgo_q4lite.ps1` | the whole PGO cycle for the shape: version → stage 1 → package → collect → merge → stage 2 → install (with `-Use`). **Two programs, two profiles**: the collection runs twice, once per program, each on the launch profile that starts it |
+| `build_hip_q4lite.ps1` | the one program (`strata.exe` at `-DSTRATA_GEOMETRY=q4_lite`), HIP/gfx1101, `-Stage 0` (plain) / `1` (`-fprofile-generate`) / `2` (`-fprofile-use`); refuses unless `strata --geometry` says q4_lite and the exe reports the version. `-Standalone` adds the retired program and its own profile |
+| `add_local_shape_build.ps1` | copies an installed **official** package of the shape as the base, replaces the program and `BUILD.json`, rewrites the manifest (`version`, `local: true`, no signature, the archs built) and re-hashes every file; then runs the start check (`verify(full=True)` + `geometry` + what a start would resolve) from the Control's own python. `-Use` pins it; `-Unpin` releases the pin |
+| `pgo_q4lite.ps1` | the whole PGO cycle for the shape: version → stage 1 → package → collect → merge → stage 2 → install (with `-Use`). **Two collection arms, one program**: the same load runs twice, once per q4_lite launch profile (`qw4q2.json`, then `qw4u.json`), and the two profiles are merged |
 
 Using a local shape engine needs the pin, and that is not obvious: `engine_component.resolve` never picks a local
 package by itself (#5114 - "a local build is only ever the chosen engine (the pin above)"), which is why a package this
@@ -207,17 +244,19 @@ components\shapes\q4_lite\.updates\state.json     {"engine": {"pinned": "0.1.75.
 With the pin, `resolve()` returns that folder; `-Unpin` deletes the field and the newest official package is used again
 (measured: `0.1.74-windows-x86_64-hip-rdna3`).
 
-Which profile runs which program matters (`"exe"` in the run config, `engine_component.expand`):
+Which profile a collection runs with is what the profile then describes (`"exe"` in the run config,
+`engine_component.expand`):
 
 | run config's `exe` | program that starts | measured here |
 | --- | --- | --- |
-| `component:strata-q4-lite` | the component's **entrypoint**, `strata.exe` — the Strata engine at the q4_lite geometry | qw4u: Qwen4-35B-A3B UD-Q8_K_XL GGUF pack, `--vision`, 128K. The serving process is `…\0.1.74-windows-x86_64-hip-rdna3\strata.exe` and its log carries `strata serve: checkpoint pool: …` |
-| `component:strata-q4-lite/strata-q4-lite` | the **standalone** program | qw4b: a `.strata` Balanced build, `--ple-gguf`, 128K, int8 K/V |
+| `component:strata-q4-lite` | the component's **entrypoint**, `strata.exe` — the Strata engine at the q4_lite geometry | qw4q2 and qw4u: Qwen4-35B-A3B packs, `component:strata-q4-lite`, 256K context (qw4u adds `--vision`). The serving process is `…\engine\<version>-windows-x86_64-hip-local\strata.exe` and its log carries `strata serve: checkpoint pool: …` |
+| `component:strata-q4-lite/strata-q4-lite` | the **retired** program; a 0.2.34 start moves it to the entrypoint before the start (`qwen4_family`) | qw4b: a `.strata` Balanced build, `--ple-gguf`, int8 K/V |
 
-So `-Config` (pinned default: qw4u.json) profiles the entrypoint with qw4u's model and
-arguments — the model that is actually served — and `-SoloConfig` (pinned default: qw4q2.json) profiles
-the standalone with qw4q2's. A program whose profile cannot be found is built without PGO and the script says so; the
-other one still gets its own profile.
+So `pgo_q4lite.ps1` takes its two arms from `$CollectShapeCfgs` in the `$CollectPref` order: `-Config` (default
+`qw4q2.json`, the IQ2_S pack) profiles first, `-SoloConfig` (default `qw4u.json`, the UD-Q8_K_XL pack with
+`--vision`) second, and both run the same program with the model and arguments that model is served with. `-Standalone`
+adds a third arm for the retired program on `-StandaloneConfig` (default `qw4b.json`). A program with no profile is
+built without PGO and the script says so; the other one still gets its own profile.
 
 `pgo_q4lite.ps1` is the one command for the whole thing. It runs both builds (instrumented, then optimized), packages
 each into the shape's engine folder, and pins the last one, so afterwards every start of that model uses it; add
@@ -248,8 +287,9 @@ Three things cost time here and are now in the scripts:
 - clang 24 + MSVC 14.52, HIP on Windows: `std::min<int64_t>` (the template argument written out) makes the host pass
   emit both the wrapper's and the CRT's definition — `definition with same mangled name … as another definition`.
   `q4_elastic.cu` writes that one comparison as a ternary.
-- The collector runs `strata-q4-lite.exe` from the **package**, with the package's `rocm\bin` first on `PATH`: a build
-  folder has the exe but no Tensile data, and a HIP engine without it dies at GPU init, after the weights are in.
+- The collector runs the program from the **package** (`strata.exe` since 0.2.34), with the package's `rocm\bin` first
+  on `PATH`: a build folder has the exe but no Tensile data, and a HIP engine without it dies at GPU init, after the
+  weights are in.
 - Where that Tensile data sits differs by package kind, and `pgo_agent_probe.py` checks both places: a local engine
   package made by `add_local_build.ps1` has `rocblas\` and `hipblaslt\` at the top level, a released shape package
   keeps them under `rocm\bin` (its `BUILD.json` says `lib_dirs: ["rocm/bin"]`). Checking only the top level refused a

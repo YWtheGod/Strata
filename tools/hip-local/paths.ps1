@@ -26,6 +26,8 @@
 #   $Preset       that profile's name (its file name), which is what `strata launch --preset` takes
 #   $EngineLog    the engine log of that profile ($RunCfg's folder, <name>.engine.log)
 #   $RunArgs      the engine argv recorded in $RunCfg ("args"), as a string array
+#   $CollectCfg   the launch profile a PGO collection runs with: the first of qw38 / qw4q2 / qw4u whose model fits
+#                 the engine the pass builds ($CollectCfgList keeps all of them; $CollectShapeCfgs the q4_lite ones)
 #   $Bench        $Work\bench          (the prompt corpus and the per-cell benchmark logs)
 #   $ProfileRoot $Work\pgo-profiles
 #
@@ -88,6 +90,33 @@ if (Test-Path $RunCfg) {
 } else {
     Write-Warning "paths.ps1: no launch profile at $RunCfg - set STRATA_RUN_CONFIG to a profile under $StrataRoot\launch."
 }
+
+# ---------- the profile a PGO collection collects with (user choice 2026-12-19) ----------
+# The order is the user's - qw38 first, then qw4q2, then qw4u - each one only where the MODEL fits the engine the pass
+# builds.  The Strata engine is compiled at the flash_next geometry, so it collects with a flash_next profile (qw38:
+# the DSH-tuned Qwen3.8-Flash-Next IQ3_S setup); a q4_lite profile (arch qwen4exp_q4_lite) names a model the flash_next
+# engine refuses at load (strata::geometry_unsupported).  The q4_lite shape engine takes the other end of the same
+# list: qw4q2 (Qwen4 IQ2_S) first, qw4u (Qwen4 UD-Q8_K_XL) second.
+# $RunCfg / $Preset are NOT touched: the preset this machine serves, and the one a build brings back, stay as they are.
+$CollectPref = @('qw38', 'qw4q2', 'qw4u')
+function Get-CollectProfiles([string]$geometry) {
+    $out = @()
+    foreach ($name in $CollectPref) {
+        $p = Join-Path $StrataRoot "launch\$name.json"
+        if (-not (Test-Path $p)) { continue }
+        $arch = ''
+        try { $arch = [string](Get-Content $p -Raw | ConvertFrom-Json).arch } catch { }
+        if ($geometry -eq 'q4_lite') { if ($arch -like 'qwen4exp_q4*') { $out += $p } }
+        else { if ($arch -notlike 'qwen4exp_q4*') { $out += $p } }
+    }
+    # Plain array output, and the callers wrap it in @(): `return ,$out` looks like the trick that keeps an array
+    # intact, but here it made one array holding one array, and every [0] then picked up both profiles (measured
+    # 12-19 on pwsh 7).
+    return $out
+}
+$CollectCfgList   = @(Get-CollectProfiles 'flash_next')   # the Strata engine's collection profiles
+$CollectCfg       = if ($CollectCfgList.Count) { $CollectCfgList[0] } else { $RunCfg }
+$CollectShapeCfgs = @(Get-CollectProfiles 'q4_lite')      # the shape engine's arms, in the same order
 
 $Bench       = Join-Path $Work 'bench'
 $ProfileRoot = Join-Path $Work 'pgo-profiles'

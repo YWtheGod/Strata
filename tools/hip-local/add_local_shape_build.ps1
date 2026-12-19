@@ -2,9 +2,10 @@
 add_local_shape_build.ps1 -- put a shape engine built on this PC (q4_lite / Qwen4-35B-A3B) into that model shape's engine
 folder as a "-local" package.
 
-  .\add_local_shape_build.ps1                      # from <Work>\build-hip-q4lite-main + <Work>\build-hip-q4lite
+  .\add_local_shape_build.ps1                      # from <Work>\build-hip-q4lite-main (the shape's one program)
   .\add_local_shape_build.ps1 -DryRun              # what would be written, nothing copied
-  .\add_local_shape_build.ps1 -RestartServe -Preset qw4u    # ... and restart the model on it (stops serving first)
+  .\add_local_shape_build.ps1 -RestartServe -Preset qw4q2    # ... and restart the model on it (stops serving first)
+  .\add_local_shape_build.ps1 -Standalone          # also carry the retired strata-q4-lite.exe; no 0.2.34 package does
 
 Where it lands: %LOCALAPPDATA%\Strata\components\shapes\<shape>\engine\<version>-windows-x86_64-hip-local\
 (terminal/strata_control/shape_engine.py: a shape's engine is its own component, beside the Strata engine's
@@ -12,15 +13,19 @@ components\engine and never inside it).  There is no add-build for shapes - `str
 Strata engine's library only - so this script is the shape's equivalent.
 
 What it does
-  1. reads the two programs build_hip_q4lite.ps1 built - strata.exe (the engine at the q4_lite geometry: the manifest's
-     entrypoint, the one `--geometry` has to answer) and strata-q4-lite.exe (the standalone program the run config
-     names) - and refuses unless they agree on the version and name themselves correctly;
+  1. reads the program build_hip_q4lite.ps1 built - strata.exe, the Strata engine at the q4_lite geometry: the
+     manifest's entrypoint, the one `--geometry` has to answer, and (since 0.2.34) the program EVERY Qwen4 build
+     runs on - and refuses unless it reports the version and names its geometry.  -Standalone adds the retired
+     strata-q4-lite.exe (engine/src/q4lite) beside it;
   2. copies an installed OFFICIAL package of the same shape as the base.  That is not a shortcut around the build: the
      ROCm runtime, the rocBLAS / hipBLASLt Tensile data, the picture readers, the licences and the hipBLASLt tuning
      tables in it are exactly what a HIP engine needs, and hand-assembling them is where a local package breaks
      (add_local_engine_data.ps1 and clean_local_engine_dlls.ps1 exist for the Strata engine's package for that reason);
-  3. replaces the two programs and BUILD.json, and rewrites the manifest: the new version, local:true, no signature,
-     the archs this build carries, and the bytes + SHA-256 of every file it names;
+  3. replaces the program and BUILD.json, and rewrites the manifest: the new version, local:true, no signature, the
+     archs this build carries, and the bytes + SHA-256 of every file it names.  A base of 0.1.83 or older still
+     carries strata-q4-lite.exe: without -Standalone that file and its manifest entry are taken out, because a
+     0.2.34 q4_lite package must not hold it (package_engine.Q4LITE_PACKAGE_BACKENDS is empty and a package that
+     names it is refused);
   4. checks the result the way a start does, from the Control's own python: engine_component.verify(full=True) hashes
      every file, and shape_engine.check_geometry / check_program go the steps the start takes;
   5. with -Use, pins the package as the shape's engine.  That step is not optional cosmetics: engine_component.resolve
@@ -40,6 +45,7 @@ param(
     [string]$From = '',
     [string]$Archs = 'gfx1101',
     [switch]$Force,
+    [switch]$Standalone,      # also install the retired strata-q4-lite.exe: since 0.2.34 no q4_lite package holds it
     [switch]$Use,             # pin this package as the shape's engine (a local build is never picked by itself)
     [switch]$Unpin,           # drop that pin: the newest official package is used again
     [switch]$RestartServe,
@@ -75,10 +81,11 @@ if ($Unpin) {
     exit 0
 }
 
-# ---------- 1. the two programs ----------
+# ---------- 1. the program ----------
 $exeM = Join-Path $MainBuild 'strata.exe'
 $exeS = Join-Path $SoloBuild 'strata-q4-lite.exe'
-foreach ($e in @($exeM, $exeS)) { if (-not (Test-Path $e)) { Stop2 "no $e - build them first: .\build_hip_q4lite.ps1" } }
+if (-not (Test-Path $exeM)) { Stop2 "no $exeM - build it first: .\build_hip_q4lite.ps1" }
+if ($Standalone -and -not (Test-Path $exeS)) { Stop2 "-Standalone: no $exeS - build it too: .\build_hip_q4lite.ps1 -Standalone" }
 
 # An instrumented (stage-1) program writes a .profraw for every run: keep those out of the component folders.
 $ignore = Join-Path $Work 'pgo-profiles\probe-ignore'
@@ -89,23 +96,26 @@ Push-Location $MainBuild
 $verM = (& $exeM --version 2>&1 | Select-Object -First 1)
 $geoM = (& $exeM --geometry 2>&1 | Select-Object -First 1)
 Pop-Location
-Push-Location $SoloBuild
-$verS = (& $exeS --version 2>&1 | Select-Object -First 1)
-Pop-Location
+$verS = ''
+if ($Standalone) {
+    Push-Location $SoloBuild
+    $verS = (& $exeS --version 2>&1 | Select-Object -First 1)
+    Pop-Location
+}
 Remove-Item Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
 
 $vm = [regex]::Match([string]$verM, '(\d+\.\d+\.\d+(?:\.\d+)?)')
 if (-not $vm.Success) { Stop2 "strata.exe answered no version: '$verM'" }
 $Version = $vm.Groups[1].Value
 if ($geoM -ne $Shape) { Stop2 "strata.exe says --geometry '$geoM', not '$Shape' - build it with .\build_hip_q4lite.ps1 (which passes -DSTRATA_GEOMETRY=$Shape)" }
-if ([string]$verS -notmatch [regex]::Escape($Version) -or [string]$verS -notmatch 'strata-q4-lite') {
+if ($Standalone -and ([string]$verS -notmatch [regex]::Escape($Version) -or [string]$verS -notmatch 'strata-q4-lite')) {
     Stop2 "strata-q4-lite.exe says '$verS' - expected 'strata-q4-lite $Version' (the two programs must be the same build)"
 }
 $Target = Join-Path $ShapeLib "$Version-windows-x86_64-hip-local"
 
 Write-Output "shape engine (local): $Shape $Version"
 Write-Output "  strata        : $exeM  [$verM, --geometry $geoM]"
-Write-Output "  strata-q4-lite: $exeS  [$verS]"
+if ($Standalone) { Write-Output "  strata-q4-lite: $exeS  [$verS]  (the retired program, -Standalone)" }
 Write-Output "  target        : $Target"
 
 # ---------- 2. the official package to derive from ----------
@@ -129,12 +139,25 @@ $refShape = [string]$refMan['shape']
 if ($refShape -ne $Shape) { Stop2 "$ref is the '$refShape' shape, not '$Shape'" }
 Write-Output "  base          : $ref ($($refMan['version']), $($refMan['id']), variant '$($refMan['variant'])')"
 
-if ((Test-Path $Target) -and -not $Force) { Stop2 "$Target already exists - delete it first (or pass -Force to overwrite it in place)" }
+# The base is the newest COMPLETE official package installed, and it supplies the ROCm runtime, the Tensile libraries,
+# the hipBLASLt tables and the licences.  Deriving a new engine from an older base has worked on this machine every
+# time so far (0.1.75 through 0.1.83 all came off the 0.1.76 package), but say it out loud when the two differ: the
+# release carries a shape package of the same version (strata-q4-lite-<version>-windows-x86_64-hip-<variant>.tar.gz),
+# and installing it - the app's Download, or `strata launch` with a $Shape model - makes the base match the build.
+$baseTrip  = (($refMan['version'] -split '\.') | Select-Object -First 3) -join '.'
+$buildTrip = (($Version -split '\.') | Select-Object -First 3) -join '.'
+if ($baseTrip -ne $buildTrip) {
+    Write-Output "  NOTE base     : the newest official $Shape package installed is $baseTrip, this build is $buildTrip (0.1.76 has been the base here since 0.1.75 and every one of those engines served fine)"
+}
+
+if ((Test-Path $Target) -and -not $Force -and -not $DryRun) { Stop2 "$Target already exists - delete it first (or pass -Force to overwrite it in place)" }
 
 if ($DryRun) {
     Write-Output "dry run: nothing was copied or written"
+    if ((Test-Path $Target) -and -not $Force) { Write-Output "NOTE         : $Target already exists - a real run needs -Force (or remove it first)" }
     Write-Output "would copy   : $ref -> $Target"
-    Write-Output "would replace: strata.exe, strata-q4-lite.exe, BUILD.json"
+    Write-Output ("would replace: {0}{1}, BUILD.json" -f 'strata.exe', $(if ($Standalone) { ', strata-q4-lite.exe' } else { '' }))
+    if (-not $Standalone) { Write-Output "would remove : strata-q4-lite.exe and its manifest entry when the base still has them (0.2.34: no q4_lite package holds that program)" }
     Write-Output "would rewrite: engine-component.json  version=$Version local=true signature=null archs=$Archs"
     exit 0
 }
@@ -164,8 +187,17 @@ $long = @(Get-ChildItem $Target -Recurse -File | Where-Object { $_.FullName.Leng
 if ($long) { Write-Output ("  WARN path length: {0} file(s) at 250+ characters, longest {1}: {2}" -f $long.Count, ($long | Measure-Object { $_.FullName.Length } -Maximum).Maximum, ($long | Sort-Object { $_.FullName.Length } -Descending | Select-Object -First 1).FullName.Substring($Target.Length + 1)) }
 
 Copy-Item $exeM (Join-Path $Target 'strata.exe') -Force
-Copy-Item $exeS (Join-Path $Target 'strata-q4-lite.exe') -Force
-Write-Output "  replaced: strata.exe, strata-q4-lite.exe"
+Write-Output "  replaced: strata.exe"
+if ($Standalone) {
+    Copy-Item $exeS (Join-Path $Target 'strata-q4-lite.exe') -Force
+    Write-Output "  replaced: strata-q4-lite.exe too (-Standalone)"
+} else {
+    # Since 0.2.34 no q4_lite package holds the standalone program (package_engine.Q4LITE_PACKAGE_BACKENDS is empty
+    # and a package that names it is refused).  A base of 0.1.83 or older still carries it: take it out of the copy,
+    # and take its manifest entry out below, or verify() looks for a file this package does not have.
+    $stale = @(Get-ChildItem $Target -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'strata-q4-lite*' })
+    foreach ($f in $stale) { Remove-Item $f.FullName -Force; Write-Output "  removed : $($f.Name)  (the retired program; -Standalone keeps it)" }
+}
 
 # ---------- 4. BUILD.json: the base's fields (lib_dirs, the picture readers, rocm, hipblaslt) plus what is local ----------
 function PgoNote([string]$buildDir) {
@@ -192,7 +224,9 @@ $build['commit']   = $commit
 $build['toolchain'] = $toolchain
 $build['pgo']      = (PgoNote $MainBuild)
 $build['built_at'] = (Get-Item (Join-Path $Target 'strata.exe')).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
-$build['programs'] = @('strata.exe', 'strata-q4-lite.exe')
+$progs = @('strata.exe')
+if ($Standalone) { $progs += 'strata-q4-lite.exe' }
+$build['programs'] = $progs
 $build['shape']    = $Shape
 $build | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Target 'BUILD.json') -Encoding utf8NoBOM
 Write-Output "  BUILD.json: source=local, version=$Version, archs=$Archs, pgo=$(PgoNote $MainBuild), lib_dirs=$($build['lib_dirs'] -join ',')"
@@ -204,15 +238,24 @@ $man['local']       = $true
 $man['signature']   = $null                       # a local build is not signed; the signature of the base covers the base's bytes
 $man['build_id']    = "local:$MainBuild"
 $man['archs']       = @(($Archs -split '[;,\s]+') | Where-Object { $_ })
-$man['min_runtime'] = $null
+$man['min_runtime'] = $null                          # no floor: a local package is pinned by hand. An OFFICIAL hip q4_lite package must name one (0.1.84, the first Control that routes every AMD tier to strata; build_hip_linux.sh refuses a SHAPE=q4_lite package without MIN_RUNTIME), because an older Control has to keep its older package.
 $man['variant']     = ''                          # the folder name says -local, as every local package in the engine library does
 $man['notes']       = "built on this computer (tools/hip-local/build_hip_q4lite.ps1); not signed by Strata"
 
+$keep = @($man['files'])
+if (-not $Standalone) {
+    $keep = @($man['files'] | Where-Object { ([string]$_['path']) -notmatch '^strata-q4-lite(\.exe)?$' })
+    if ($keep.Count -lt $man['files'].Count) { Write-Output "  manifest: dropped $($man['files'].Count - $keep.Count) entry naming strata-q4-lite (the retired program)" }
+}
+$man['files'] = $keep
+
 $listed = @{}
 foreach ($e in $man['files']) { $listed[([string]$e['path']).ToLower()] = $e }
-# The two programs and BUILD.json are in the base manifest; add an entry for anything the base did not list, so the
+# The program(s) and BUILD.json are in the base manifest; add an entry for anything the base did not list, so the
 # verify() covers what this package actually runs.
-foreach ($rel in @('strata.exe', 'strata-q4-lite.exe', 'BUILD.json')) {
+$wanted = @('strata.exe', 'BUILD.json')
+if ($Standalone) { $wanted += 'strata-q4-lite.exe' }
+foreach ($rel in $wanted) {
     if (-not $listed.ContainsKey($rel)) {
         $man['files'] += @{ path = $rel; sha256 = ''; bytes = 0 }
         Write-Output "  manifest: added an entry for $rel (the base did not list it)"
@@ -263,6 +306,7 @@ import sys
 from pathlib import Path
 from strata_control import engine_component as ec, shape_engine as se
 shape, comp, folder, use = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "1"
+want_solo = sys.argv[5] == "1"                      # -Standalone: the retired program is expected in the package
 root = se.root(shape, comp)
 cid = se.component_id(shape)
 try:
@@ -281,9 +325,15 @@ env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
 print(f"lib dirs   : {';'.join(dirs)}")
 ok, why = se.check_geometry(Path(c.exe), shape, env=env)
 print(f"geometry   : {'ok' if ok else 'FAIL'} {why}")
-solo = ec.program_path(Path(c.exe), 'strata-q4-lite')
-ok2, why2 = se.check_program(solo, 'strata-q4-lite', env=env)
-print(f"extra prog : {solo} {'ok' if ok2 else 'FAIL'} {why2}")
+ok2 = True
+if want_solo:
+    solo = ec.program_path(Path(c.exe), 'strata-q4-lite')
+    ok2, why2 = se.check_program(solo, 'strata-q4-lite', env=env)
+    print(f"extra prog : {solo} {'ok' if ok2 else 'FAIL'} {why2}")
+else:
+    held = [f.path for f in c.files if str(f.path).lower().startswith("strata-q4-lite")]
+    print(f"extra prog : none (0.2.34: every Qwen4 build runs on the entrypoint){'  FAIL still in the package: ' + ', '.join(held) if held else ''}")
+    ok2 = not held
 # What a start would actually pick: the pin (a local build) or the newest official package.
 try:
     chosen = ec.resolve(root, component_id=cid)
@@ -301,7 +351,7 @@ raise SystemExit(0 if (ok and ok2) else 1)
 $wasPyPath = $env:PYTHONPATH
 $env:PYTHONPATH = if ($wasPyPath) { $ControlDir + ';' + $wasPyPath } else { $ControlDir }
 Push-Location $ControlDir
-& $ControlPy $check $Shape (Join-Path $StrataRoot 'components') $Target $(if ($Use) { '1' } else { '0' }) 2>&1 | ForEach-Object { Write-Output "  $_" }
+& $ControlPy $check $Shape (Join-Path $StrataRoot 'components') $Target $(if ($Use) { '1' } else { '0' }) $(if ($Standalone) { '1' } else { '0' }) 2>&1 | ForEach-Object { Write-Output "  $_" }
 $code = $LASTEXITCODE
 Pop-Location
 if ($wasPyPath) { $env:PYTHONPATH = $wasPyPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
