@@ -187,9 +187,10 @@
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
-#ifdef STRATA_WITH_LOOP
+// The <think> ... </think> span state (loop_think_step / loop_think_state_after) is a header-only inline helper with
+// no device code and no symbol to link, so it is included in every build: STRATA_WITH_LOOP is defined by the q4_lite
+// geometry alone (cmake/strata_geometry.cmake), and --think-temp needs the span in the Flash-Next build too.
 #include "strata/kernels/loop_adapter.hpp"
-#endif
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
@@ -1469,6 +1470,15 @@ struct Options {
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
 #endif
+    /// **--think-temp F** (serve, opt-in, default 0 = off): while an open `<think> ... </think>` span is active, the
+    /// verify window's head samples at F instead of the request's temperature, and the request's own value returns the
+    /// moment the span closes.  Only the temperature moves: the filters, the penalties, the bias, the seed and the
+    /// draw counter stay the request's.  A request that asked for greedy (no temperature) is left greedy - the
+    /// greedy-only draft and tree paths are decided once per request, before any token exists (see the serve
+    /// request loop: srv_ubtree_req, srv_mtp_tree, srv_sam_fast_skip_on, and the KQP coalesced-BGEN gate).
+    float think_temp = 0.0f;         ///< --think-temp F (0 = off; the default path is untouched)
+    int32_t think_start_id = 248068; ///< --think-temp-ids START END (<think>, default Qwen3.8-Flash-Next)
+    int32_t think_end_id = 248069;   ///< --think-temp-ids START END (</think>, default Qwen3.8-Flash-Next)
 };
 
 void usage() {
@@ -1549,6 +1559,10 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                  "  --think-temp F     serve: sample at F while a <think>...</think> span is open, and at the\n"
+                  "                       request's own temperature once it closes (0 = off; a request that asked\n"
+                  "                       for greedy, or a --batch request, keeps today's behavior)\n"
+                  "  --think-temp-ids START END  the <think> and </think> token IDs (default 248068 248069)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4373,6 +4387,11 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+         else if (a == "--think-temp") o.think_temp = (float) std::atof(next("--think-temp"));
+         else if (a == "--think-temp-ids") {
+             o.think_start_id = (int32_t) std::atoi(next("--think-temp-ids"));
+             o.think_end_id = (int32_t) std::atoi(next("--think-temp-ids"));
+         }
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -6082,6 +6101,12 @@ int main(int argc, char** argv) {
         (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
         (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
         std::fprintf(stderr, "strata generate: invalid sampling or resource parameter\n");
+        return 2;
+    }
+    if (!std::isfinite(o.think_temp) || o.think_temp < 0.0f ||
+        (o.think_temp > 0.0f && (o.think_start_id < 0 || o.think_end_id < 0 || o.think_start_id == o.think_end_id))) {
+        std::fprintf(stderr, "strata generate: --think-temp needs a temperature above 0 and --think-temp-ids two "
+                             "different token ids (default 248068 248069)\n");
         return 2;
     }
     if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
@@ -27491,13 +27516,40 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
+            // --think-temp F (opt-in, default off): while an open <think> ... </think> span is active the head samples
+            // at F, and the request's own temperature returns the moment the span closes.  Only the temperature moves:
+            // top_k / top_p / min_p, the penalties, the logit bias, the seed and the draw counter stay the request's
+            // (run() takes sp.counter from the window's position, so a mid-request change cannot repeat a draw).
+            // The span is the looped adapter's tested machine: read over the request's prompt ids - the history's
+            // <think> ... </think> pairs cancel, and a thinking-off prompt ends with the CLOSED empty block, so the
+            // state is false there - then advanced by every committed token (see emit_token).
+            //
+            // The guard is the point of this first version.  The greedy-only draft and tree paths below are decided
+            // once, from req_sp, before a single token exists; a request that asked for greedy has no sampled span to
+            // switch into without re-deciding them.  So a greedy request, and a --batch request (one SamplerParams
+            // per slot, set_slot_sampling), keeps today's behavior byte for byte and says so once per engine.
+            strata::kernels::SamplerParams think_sp = req_sp;
+            const bool think_span = o.think_temp > 0.0f && req_temperature > 0.0f && o.batch == 0 && !clone_admission;
+            if (think_span) {
+                think_sp.temperature = o.think_temp;
+                think_sp.greedy = false;   // req_temperature > 0 already said so; explicit for the reader
+            }
+            static bool think_guard_said = false;
+            if (o.think_temp > 0.0f && !think_span && !think_guard_said) {
+                think_guard_said = true;
+                std::fprintf(stderr, "strata serve: --think-temp %g is not applied to this request: it asked for greedy"
+                                      " (no temperature) or runs on --batch, where the sampling is fixed for the whole"
+                                      " request\n", (double) o.think_temp);
+            }
+            bool in_think = think_span && strata::kernels::loop_think_state_after(
+                ids.data(), n, o.think_start_id, o.think_end_id);
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
-            ver.set_sampling(req_sp);
-            if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
-            if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            ver.set_sampling(in_think ? think_sp : req_sp);
+            if (pipe) ver_b.set_sampling(in_think ? think_sp : req_sp);   // (reaches the later stage's odd verifier)
+            if (use_mtp) mtp.set_draft_sampling(in_think ? think_sp : req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -28254,6 +28306,20 @@ int main(int argc, char** argv) {
             auto emit_token = [&](int32_t token) {
                 if (clone_admission) pending_token = token;
                 else std::printf("T %d\n", (int) token);
+                // --think-temp: a committed token is the only thing that can close the span.  The switch lands on the
+                // NEXT window, which is where the head reads its parameters anyway (verify.cpp run(): the graph holds
+                // no sampler, and a sampled request is sampled again after the replay with this call's parameters).
+                if (think_span) {
+                    const bool now = strata::kernels::loop_think_step(in_think, (int64_t) token,
+                                                                      o.think_start_id, o.think_end_id);
+                    if (now != in_think) {
+                        in_think = now;
+                        const strata::kernels::SamplerParams& sp = now ? think_sp : req_sp;
+                        ver.set_sampling(sp);
+                        if (pipe) ver_b.set_sampling(sp);
+                        if (use_mtp) mtp.set_draft_sampling(sp);
+                    }
+                }
             };
             auto emit_lp_line = [&](const strata::core::Verifier& v, int t, int32_t token) {
                 static std::vector<float> scratch;
