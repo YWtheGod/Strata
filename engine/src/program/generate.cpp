@@ -1470,16 +1470,50 @@ struct Options {
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
 #endif
-    /// **--think-temp F** (serve, opt-in, default 0 = off): while an open `<think> ... </think>` span is active, the
-    /// verify window's head samples at F instead of the request's temperature, and the request's own value returns the
-    /// moment the span closes.  Only the temperature moves: the filters, the penalties, the bias, the seed and the
-    /// draw counter stay the request's.  A request that asked for greedy (no temperature) is left greedy - the
+    /// **--think-temp** (serve, opt-in, default off): while an open `<think> ... </think>` span is active, the verify
+    /// window's head samples at the given values instead of the request's, and the request's own values return the
+    /// moment the span closes.  `--think-temp F` moves the temperature only; `--think-temp F,P,K` moves temperature,
+    /// top_p and top_k, over what the request sent.  The penalties, the bias, min_p, the seed and the draw counter
+    /// always stay the request's.  A request that asked for greedy (no temperature) is left greedy - the
     /// greedy-only draft and tree paths are decided once per request, before any token exists (see the serve
     /// request loop: srv_ubtree_req, srv_mtp_tree, srv_sam_fast_skip_on, and the KQP coalesced-BGEN gate).
-    float think_temp = 0.0f;         ///< --think-temp F (0 = off; the default path is untouched)
+    float think_temp = 0.0f;         ///< --think-temp F, or --think-temp T,P,K (0 = off; the default path is untouched)
+    float think_top_p = 1.0f;        ///< the three-value form's top_p (1.0 = the filter off); unused without it
+    int think_top_k = 0;             ///< the three-value form's top_k (0 or above 64 = the widest list, the sampler's rule)
+    bool think_filters = false;      ///< true when --think-temp gave the three values: the span's top_p / top_k too
     int32_t think_start_id = 248068; ///< --think-temp-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t think_end_id = 248069;   ///< --think-temp-ids START END (</think>, default Qwen3.8-Flash-Next)
 };
+
+/// **--think-temp** takes ONE value (the thinking span's temperature) or THREE comma-separated values
+/// (temperature, top_p, top_k): the three-value form overrides the request's filters for the span as well, the
+/// one-value form changes the temperature only.  Anything else - an empty part, a non-number, two or four values -
+/// is refused with a message rather than truncated.
+bool parse_think_sampling(const char* s, float& temp, float& top_p, int& top_k, bool& filters, std::string& err) {
+    temp = 0.0f; top_p = 1.0f; top_k = 0; filters = false;
+    if (s == nullptr || *s == '\0') { err = "needs a value"; return false; }
+    float v[3] = { 0.0f, 1.0f, 0.0f };
+    int n = 0;
+    const char* p = s;
+    while (n < 4) {
+        char* e = nullptr;
+        const float f = std::strtof(p, &e);
+        if (e == p) { err = "not a number"; return false; }
+        while (*e == ' ' || *e == '\t') ++e;
+        if (n < 3) v[n] = f;
+        ++n;   // counted even past the third, so "1,2,3,4" is refused instead of silently truncated
+        if (*e == '\0') break;
+        if (*e != ',') { err = "expected a , between the values"; return false; }
+        p = e + 1;
+        if (*p == '\0') { err = "an empty value after the last ,"; return false; }
+    }
+    if (n == 1) { temp = v[0]; return true; }
+    if (n != 3) { err = "one value (the temperature) or three (temperature,top_p,top_k)"; return false; }
+    const int k = (int) v[2];
+    if ((float) k != v[2]) { err = "top_k must be a whole number"; return false; }
+    temp = v[0]; top_p = v[1]; top_k = k; filters = true;
+    return true;
+}
 
 void usage() {
     std::fprintf(stderr,
@@ -1562,6 +1596,8 @@ void usage() {
                   "  --think-temp F     serve: sample at F while a <think>...</think> span is open, and at the\n"
                   "                       request's own temperature once it closes (0 = off; a request that asked\n"
                   "                       for greedy, or a --batch request, keeps today's behavior)\n"
+                  "  --think-temp F,P,K the same for the whole chain the span uses: temperature, top_p (1 = off) and\n"
+                  "                       top_k (0 = the widest list), over what the request sent\n"
                   "  --think-temp-ids START END  the <think> and </think> token IDs (default 248068 248069)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
@@ -4387,7 +4423,14 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
-         else if (a == "--think-temp") o.think_temp = (float) std::atof(next("--think-temp"));
+         else if (a == "--think-temp") {
+             std::string terr;
+             if (!parse_think_sampling(next("--think-temp"), o.think_temp, o.think_top_p, o.think_top_k,
+                                       o.think_filters, terr)) {
+                 std::fprintf(stderr, "--think-temp: %s (F, or F,P,K)\n", terr.c_str());
+                 return 2;
+             }
+         }
          else if (a == "--think-temp-ids") {
              o.think_start_id = (int32_t) std::atoi(next("--think-temp-ids"));
              o.think_end_id = (int32_t) std::atoi(next("--think-temp-ids"));
@@ -6104,9 +6147,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!std::isfinite(o.think_temp) || o.think_temp < 0.0f ||
+        (o.think_filters && (!std::isfinite(o.think_top_p) || o.think_top_p <= 0.0f || o.think_top_p > 1.0f ||
+                             o.think_top_k < 0 || o.think_top_k > 64)) ||
         (o.think_temp > 0.0f && (o.think_start_id < 0 || o.think_end_id < 0 || o.think_start_id == o.think_end_id))) {
-        std::fprintf(stderr, "strata generate: --think-temp needs a temperature above 0 and --think-temp-ids two "
-                             "different token ids (default 248068 248069)\n");
+        std::fprintf(stderr, "strata generate: --think-temp needs a temperature above 0"
+                             " (top_p in (0, 1] and top_k in 0..64 with the three-value form; 0 = the widest list)"
+                             " and --think-temp-ids two different token ids (default 248068 248069)\n");
         return 2;
     }
     if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
@@ -27517,9 +27563,10 @@ int main(int argc, char** argv) {
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
             // --think-temp F (opt-in, default off): while an open <think> ... </think> span is active the head samples
-            // at F, and the request's own temperature returns the moment the span closes.  Only the temperature moves:
-            // top_k / top_p / min_p, the penalties, the logit bias, the seed and the draw counter stay the request's
-            // (run() takes sp.counter from the window's position, so a mid-request change cannot repeat a draw).
+            // at F, and the request's own temperature returns the moment the span closes.  --think-temp F,P,K does the
+            // same for temperature, top_p and top_k at once, over what the request sent.  min_p, the penalties, the
+            // logit bias, the seed and the draw counter always stay the request's (run() takes sp.counter from the
+            // window's position, so a mid-request change cannot repeat a draw).
             // The span is the looped adapter's tested machine: read over the request's prompt ids - the history's
             // <think> ... </think> pairs cancel, and a thinking-off prompt ends with the CLOSED empty block, so the
             // state is false there - then advanced by every committed token (see emit_token).
@@ -27533,6 +27580,10 @@ int main(int argc, char** argv) {
             if (think_span) {
                 think_sp.temperature = o.think_temp;
                 think_sp.greedy = false;   // req_temperature > 0 already said so; explicit for the reader
+                if (o.think_filters) {   // --think-temp F,P,K: the span's filters too, over the request's own
+                    think_sp.top_p = o.think_top_p;
+                    think_sp.top_k = o.think_top_k;   // 0 (or above 64) = the widest list, the sampler's own rule
+                }
             }
             static bool think_guard_said = false;
             if (o.think_temp > 0.0f && !think_span && !think_guard_said) {
