@@ -259,6 +259,36 @@ if (Do 'install') {
         Write-Output "pin        : not written (-Use pins it; without a pin a start keeps using the newest official package)"
     }
 
+    # GEMM data: package_engine carries the exe and the DLLs, not the rocBLAS / hipBLASLt Tensile
+    # libraries. Without them the engine loads, reaches READY, then dies on the first GEMM with
+    # "rocBLAS error: Cannot read <pkg>/rocblas/library/TensileLibrary.dat ... for GPU arch" and the
+    # server gives up after 3 stops (the neon preset on 2026-12-20). Source: the newest installed
+    # package that carries rocblas\library (official first - the data has to suit the rocBLAS that
+    # reads it; every rocblas.dll on this PC is 5.8.0.0, so any of them suits). rocm\ is NOT copied:
+    # the engine's GEMM DLLs sit beside it already, and a second copy under rocm\bin is the
+    # duplication that crashes prefill (strata-local-engine-packaging, pit 2).
+    $dataCand = @(Get-ChildItem (Join-Path $StrataRoot 'components\engine') -Directory -ErrorAction SilentlyContinue |
+                  Where-Object { Test-Path (Join-Path $_.FullName 'rocblas\library') } |
+                  Sort-Object -Property @{ Expression = { $_.Name -notlike '*-local' }; Descending = $true },
+                                          @{ Expression = { $v = [regex]::Match($_.Name, '^(\d+(?:\.\d+)*)').Groups[1].Value
+                                                            [version]$v }; Descending = $true })
+    if ($dataCand) {
+        $dataSrc = $dataCand[0].FullName
+        Write-Output "data source: $(Split-Path $dataSrc -Leaf)  (newest installed package carrying rocblas\library)"
+        foreach ($d in @('rocblas', 'hipblaslt', 'tuning')) {
+            $s = Join-Path $dataSrc $d
+            $t = Join-Path $Target $d
+            if (-not (Test-Path $s)) { Write-Output "  data    $d : the source has none - skipped"; continue }
+            if (Test-Path $t) { Remove-Item $t -Recurse -Force }
+            Copy-Item $s $t -Recurse -Force
+            $f = @(Get-ChildItem $t -Recurse -File)
+            Write-Output ("  data    {0,-10} {1,4} files  {2,6:N1} MB" -f $d, $f.Count, (($f | Measure-Object Length -Sum).Sum / 1MB))
+        }
+    } else {
+        Write-Output "  WARN no installed package carries rocblas\library - the engine will fail on the first GEMM;"
+        Write-Output "       copy rocblas\, hipblaslt\, tuning\ from an installed HIP package into $Target by hand"
+    }
+
     # check it the way a start does, from the Control's own python
     if (-not $ControlPy -or -not (Test-Path $ControlPy)) { Stop2 "no Control interpreter at $ControlPy - cannot run the start check" '-From install' }
     $check = Join-Path $env:TEMP 'strata-nemochonk-check.py'
