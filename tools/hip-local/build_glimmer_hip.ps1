@@ -130,7 +130,7 @@ if (Do 'configure') {
              "-DCMAKE_HIP_ARCHITECTURES=$Archs",
              "-DGLIMMER_VERSION=$Version",
              '-DSTRATA_BUILD_TESTS=OFF',
-             '-DCMAKE_HIP_FLAGS=--rocm-path=$rocmF --rocm-device-lib-path=$rocmF/lib/llvm/amdgcn/bitcode')
+             "-DCMAKE_HIP_FLAGS=--rocm-path=$rocmF --rocm-device-lib-path=$rocmF/lib/llvm/amdgcn/bitcode")
     Write-Output "configure  : cmake $($cfg -join ' ')"
     & cmake @cfg
     if ($LASTEXITCODE -ne 0) { Stop2 "configure failed (exit $LASTEXITCODE)" '-From configure' }
