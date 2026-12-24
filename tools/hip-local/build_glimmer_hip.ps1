@@ -23,8 +23,12 @@ What the build uses: engine/src/glimmer/CMakeLists.txt configured standalone wit
 CUDA-only lane and is not used here).  The cleanroom AMD HIP backend is ZERO-BLAS: it links hip::host and
 Threads only - no hipBLAS, no rocBLAS, no hipBLASLt (engine/src/glimmer/CMakeLists.txt's STRATA_ENABLE_HIP
 branch) - so, unlike the nemochonk package, this one needs NO rocBLAS/hipBLASLt Tensile data beside the exe.
-amdhip64.dll belongs to the AMD driver and is never bundled (tools/packaging/binary_deps.py).  Toolchain:
-the pip ROCm SDK + AMD clang (the configure_hip.ps1 pattern of this folder), Ninja, Release, no PGO.
+Since 0.2.41 (tools/packaging/binary_deps.py, #10846/#10899) a Windows HIP package MUST bundle amdhip64_*.dll,
+so the package step stages the toolchain's ROCm runtime (amdhip64_*.dll, amd_comgr*.dll, rocm_kpack*.dll) from
+$Rocm\bin exactly as the upstream tools/packaging/glimmer/build.py does.  amd_comgr*.dll is loaded by the HIP
+runtime with LoadLibrary (not a PE import), so package_engine.py cannot discover it on its own; without it the
+SDK's amdhip64_7.dll fails hipGetDeviceCount with "no ROCm-capable device is detected".
+Toolchain: the pip ROCm SDK + AMD clang (the configure_hip.ps1 pattern of this folder), Ninja, Release, no PGO.
 
 Version: the shared engine version of engine/CMakeLists.txt (0.1.90) plus this folder's build number
 (-BuildNumber, default 37 as every local build here): 0.1.90.37, passed to CMake as -DGLIMMER_VERSION (the
@@ -159,6 +163,21 @@ if (Do 'package') {
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
     Copy-Item $exe (Join-Path $StageDir "$Program.exe") -Force
+    # Stage the HIP runtime beside the exe (same three patterns as tools/packaging/glimmer/build.py, #10846/#10899):
+    # amdhip64_*.dll + rocm_kpack*.dll are PE imports, but amd_comgr*.dll is opened by the runtime with LoadLibrary,
+    # so package_engine.py's import scan never copies it; without it the SDK's amdhip64_7.dll cannot enumerate the
+    # GPU ("no ROCm-capable device is detected", hipErrorNoDevice).  Remaining transitive imports (the MSVC CRT)
+    # are still closed by package_engine.py below.
+    $rbin = Join-Path $Rocm 'bin'
+    $stageCounts = @{}
+    foreach ($pat in 'amdhip64_*.dll', 'amd_comgr*.dll', 'rocm_kpack*.dll') {
+        $hits = @(Get-ChildItem $rbin -Filter $pat -File -ErrorAction SilentlyContinue)
+        foreach ($dll in $hits) { Copy-Item $dll.FullName (Join-Path $StageDir $dll.Name) -Force }
+        $stageCounts[$pat] = $hits.Count
+    }
+    if ($stageCounts['amdhip64_*.dll'] -lt 1) { Stop2 "no amdhip64_*.dll under $rbin - cannot stage the HIP runtime" '-From package' }
+    if ($stageCounts['amd_comgr*.dll'] -lt 1) { Stop2 "no amd_comgr*.dll under $rbin - cannot stage the HIP runtime compiler" '-From package' }
+    Write-Output "runtime    : amdhip64=$($stageCounts['amdhip64_*.dll']) amd_comgr=$($stageCounts['amd_comgr*.dll']) rocm_kpack=$($stageCounts['rocm_kpack*.dll']) from $rbin"
     $commit = ''
     $top = (& git -C $RepoRoot rev-parse --show-toplevel 2>$null)
     if ($LASTEXITCODE -eq 0 -and $top) { $commit = ((& git -C $top rev-parse --short=12 HEAD 2>$null) | Out-String).Trim() }
@@ -183,7 +202,7 @@ if (Do 'package') {
     # the redistributable CRT folder of this VS (VC\Redist\MSVC\<ver>\x64\Microsoft.VC*.CRT - not Redist\MSVC),
     # the newest one; System32 as the fallback on a machine that has the runtime installed (it warns, and the
     # notice package_engine writes names whichever way they got in).  The zero-BLAS HIP backend links no GEMM
-    # DLL of its own; amdhip64.dll is the AMD driver's and is never bundled (tools/packaging/binary_deps.py).
+    # DLL of its own; its HIP runtime (amdhip64/amd_comgr/rocm_kpack) is already staged in $StageDir above.
     $vcRedist = @(Get-ChildItem (Join-Path $VS 'VC\Redist\MSVC') -Recurse -Directory -ErrorAction SilentlyContinue |
                   Where-Object { $_.Name -like 'Microsoft.VC*.CRT' -and $_.FullName -match '\\x64\\Microsoft\.VC[^\\]+$' -and $_.FullName -notmatch 'onecore' } |
                   Sort-Object Name -Descending |
