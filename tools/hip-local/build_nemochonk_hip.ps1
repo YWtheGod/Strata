@@ -16,9 +16,12 @@ writes the Strata engine's library only - so this script is the shape's equivale
 add_local_shape_build.ps1 it assembles the package FROM SCRATCH: this shape has no official package for
 gfx1101 (the release HIP list is gfx1030;gfx1100;gfx1151;gfx1201, tools/packaging/nemochonk/build.py),
 so there is no official base to derive from.  The package holds the ncx runtime exe (renamed to the
-component entrypoint `strata-nemochonk.exe`), the ROCm DLLs it imports (hipblas.dll from the SDK bin;
-amdhip64.dll belongs to the AMD driver and is never bundled - tools/packaging/binary_deps.py), BUILD.json,
-the licences, and a manifest with local:true, no signature, the archs this build carries.
+component entrypoint `strata-nemochonk.exe`), the ROCm DLLs it imports (hipblas.dll etc. from the SDK bin),
+plus the ROCm runtime trio staged beside the exe (amdhip64_*.dll, amd_comgr*.dll, rocm_kpack*.dll from
+$Rocm\bin - since 0.2.41 Windows HIP packages must bundle amdhip64_*.dll, tools/packaging/binary_deps.py
+#10846/#10899; amd_comgr*.dll is opened by the runtime with LoadLibrary, not a PE import, so package_engine.py
+cannot discover it on its own and without it hipGetDeviceCount fails with "no ROCm-capable device is
+detected"), BUILD.json, the licences, and a manifest with local:true, no signature, the archs this build carries.
 
 What the build uses: engine/src/nemochonk/hip/CMakeLists.txt (the engine lane's standalone AMD HIP build,
 owner-approved 12-18, tools/no_ggml_allowlist.txt): the same nc_*.cu / ncx sources as the CUDA build,
@@ -90,7 +93,7 @@ if ($DryRun) {
     Write-Output "dry run: nothing was run"
     Write-Output "would configure: cmake -G Ninja -S $SrcTree -B $BuildDir -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH=$Archs -DNEMOCHONK_VERSION=$Version (SDK clang compilers, CMAKE_HIP_FLAGS --rocm-path/--rocm-device-lib-path)"
     Write-Output "would build   : targets ncx, strata-nemochonk, nc_unit_test"
-    Write-Output "would package : package_engine.py --backend hip --shape $Shape --version $Version --arch $Archs --entrypoint $Program.exe --include licenses/* --search <SDK>/bin"
+    Write-Output "would package : package_engine.py --backend hip --shape $Shape --version $Version --arch $Archs --entrypoint $Program.exe --include licenses/* --search <SDK>/bin (after staging amdhip64_*.dll, amd_comgr*.dll, rocm_kpack*.dll from <SDK>/bin)"
     Write-Output "would install : $Target$(if ($Use) { ' and pin it' })"
     exit 0
 }
@@ -162,6 +165,21 @@ if (Do 'package') {
     if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
     Copy-Item $exe (Join-Path $StageDir "$Program.exe") -Force
+    # Stage the HIP runtime beside the exe (same three patterns as tools/packaging/glimmer/build.py, #10846/#10899):
+    # amdhip64_*.dll + rocm_kpack*.dll are PE imports, but amd_comgr*.dll is opened by the runtime with LoadLibrary,
+    # so package_engine.py's import scan never copies it; without it the SDK's amdhip64_7.dll cannot enumerate the
+    # GPU ("no ROCm-capable device is detected", hipErrorNoDevice).  Remaining transitive imports (the MSVC CRT,
+    # the rocBLAS/hipBLASLt DLLs) are still closed by package_engine.py below.
+    $rbin = Join-Path $Rocm 'bin'
+    $stageCounts = @{}
+    foreach ($pat in 'amdhip64_*.dll', 'amd_comgr*.dll', 'rocm_kpack*.dll') {
+        $hits = @(Get-ChildItem $rbin -Filter $pat -File -ErrorAction SilentlyContinue)
+        foreach ($dll in $hits) { Copy-Item $dll.FullName (Join-Path $StageDir $dll.Name) -Force }
+        $stageCounts[$pat] = $hits.Count
+    }
+    if ($stageCounts['amdhip64_*.dll'] -lt 1) { Stop2 "no amdhip64_*.dll under $rbin - cannot stage the HIP runtime" '-From package' }
+    if ($stageCounts['amd_comgr*.dll'] -lt 1) { Stop2 "no amd_comgr*.dll under $rbin - cannot stage the HIP runtime compiler" '-From package' }
+    Write-Output "runtime    : amdhip64=$($stageCounts['amdhip64_*.dll']) amd_comgr=$($stageCounts['amd_comgr*.dll']) rocm_kpack=$($stageCounts['rocm_kpack*.dll']) from $rbin"
     $commit = ''
     $top = (& git -C $RepoRoot rev-parse --show-toplevel 2>$null)
     if ($LASTEXITCODE -eq 0 -and $top) { $commit = ((& git -C $top rev-parse --short=12 HEAD 2>$null) | Out-String).Trim() }
