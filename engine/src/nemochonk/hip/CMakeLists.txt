@@ -32,7 +32,8 @@ if(NOT NEMOCHONK_VERSION)
 endif()
 
 set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu)
-set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
+# nc_unit_test.cpp now includes ncx/ncx_iq_codec.cuh (device intrinsics), as upstream's NEMOCHONK_HIP branch does.
+set_source_files_properties(${_nc_cu} ${_nc_dir}/nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
 
 set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
 set(_nc_is_x86 OFF)
