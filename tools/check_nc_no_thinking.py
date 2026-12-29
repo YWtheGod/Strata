@@ -25,7 +25,9 @@ What it asserts, one line each, PASS/FAIL, and the whole conversation (requests 
 
 The same chat request on the plain address is an INFO line, not an assertion: it is the evidence that this server
 does think when a client asks it to, so the /NC answers above differ by the address and not by the prompt.  With
---engine-log (default: %LOCALAPPDATA%/Strata/launch/qw38.engine.log) the new lines that name NCGEN are logged too.
+--engine-log (default: %LOCALAPPDATA%/Strata/launch/qw38.engine.log) the new `serve: prompt` lines - what each
+request read and reused - are logged too; an `NCGEN` line among them would mean the server still runs the older
+/NC that kept its request out of the conversation cache.
 
 Exit 0 all assertions passed, 1 at least one failed, 2 the server could not be reached or the arguments are wrong.
 """
@@ -170,7 +172,8 @@ def timed(report: Report, label: str, answer: dict | None) -> None:
 
 
 def new_engine_lines(path: Path, offset: int) -> list[str]:
-    """The engine log's new lines that name the generation word (NCGEN / GEN after NCGEN) or a request's numbers."""
+    """The engine log's new lines that show what a request read (`serve: prompt`) - and any `NCGEN` line, which only
+    a server older than the cache-answering /NC would write."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
             f.seek(offset)
@@ -178,7 +181,7 @@ def new_engine_lines(path: Path, offset: int) -> list[str]:
     except (OSError, ValueError):
         return []
     return [line.strip() for line in text.splitlines()
-            if "NCGEN" in line or "GEN after" in line or "serve: prompt" in line]
+            if "serve: prompt" in line or "NCGEN" in line]
 
 
 def main(argv=None) -> int:
@@ -189,7 +192,7 @@ def main(argv=None) -> int:
                       help="log file (default: %(default)s)")
     args.add_argument("--engine-log", default=str(Path(os.environ.get("LOCALAPPDATA", "")) / "Strata" / "launch" /
                                                   "qw38.engine.log"),
-                      help="the engine's log, for the NCGEN lines (default: %(default)s)")
+                      help="the engine's log, for the request lines (default: %(default)s)")
     args.add_argument("--timeout", type=float, default=900.0, help="seconds one answer may take (default: %(default)s)")
     args.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="the answer's room (default: %(default)s)")
     args.add_argument("--prompt", default=PROMPT, help="the question every route is asked")
@@ -343,7 +346,7 @@ def main(argv=None) -> int:
     if not engine_log.is_file():
         report.info("engine log not found", f"{engine_log}")
     elif not lines:
-        report.info("engine log", "no new NCGEN / prompt line (the engine writes them a moment later)")
+        report.info("engine log", "no new prompt line (the engine writes them a moment later)")
     else:
         report.info("engine log", f"{len(lines)} new line(s)")
         for line in lines[-12:]:

@@ -488,7 +488,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | OpenAI text completions (stream and non-stream, raw prompt) | `POST /v1/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
-| The same two, for a request that must not lean on the conversation cache | `POST /NC/v1/chat/completions`, `POST /NC/v1/messages` |
+| The same two, answered without the thinking whatever the client asks for | `POST /NC/v1/chat/completions`, `POST /NC/v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
@@ -539,19 +539,16 @@ print(r.choices[0].message.content)
   feature is `false`. `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_system_role` and
   `supports_preserve_reasoning` are hints for clients, not a promise that the model follows a request. Zed's llama.cpp provider
   reads this object to offer tools.
-- **`/NC`: a request that does not lean on the conversation cache.** `POST /NC/v1/chat/completions` and `POST /NC/v1/messages`
-  are those two endpoints on a second address - the body, the reply and the errors are the same. Inside, the request goes to the
-  engine as `NCGEN` instead of `GEN` ([BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve)): it
-  reads its whole prompt again, and the conversation it leaves behind is never taken up by a later request. A side question, a
-  title or a probe from another app then costs only its own prompt read, and the chat that comes after it resumes where it
-  stopped. That needs the conversation cache: the chat's conversation goes to it before the side request overwrites the session,
-  and a cache the engine sized from too little free RAM (off) or a park its RAM floor refused keeps nothing - the chat then
-  reads its whole prompt again, and the server says the first case at start.
-  [BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve) has the settings and what a park costs.
-  The usual address is unchanged - nothing is asked for unless the path says so. It does not apply to a batch slot
-  (`--batch`, `--parallel`), which goes as `BGEN` and has no no-cache form, nor to the paths the app's shared port allows.
-  Measured on one RX 7800 XT (Qwen3.8-Flash-Next IQ3_S, 63.6 GB of RAM): a 60K-token chat parked in 0.39 s and its next turn
-  after three side requests read 23 tokens instead of 60,556.
+- **`/NC`: the same requests, without the thinking.** `POST /NC/v1/chat/completions` and `POST /NC/v1/messages`
+  are those two endpoints on a second address - the body, the reply and the errors are the same, and so is the cache:
+  the request goes to the engine as the same `GEN` and leans on the conversation cache like any other. The one
+  difference is the thinking: a request that answers with the model's own text is answered without it, whatever level
+  the client asked for. The level is written as "none" in every shape a client names one in, so it cannot be turned
+  back on, and a family whose template has no off switch gets its lowest level instead (Muse-Glimmer's is "low"). An
+  /NC query returns the answer, not a hidden thinking. The usual address is unchanged - nothing is asked for unless
+  the path says so. (The address used to send the engine `NCGEN` so a side request would not take a chat's place in
+  the cache; that is gone now that the conversation cache keeps several conversations side by side - the engine line
+  itself remains for clients that write the engine's stdin directly, [BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve).)
 
 ### Thinking levels: none, low, medium, high
 
@@ -932,7 +929,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `"strata_prefix": {"messages": 1}` (per request, opt-in) | One long document, many questions. Marks where the document ends: `{"messages": 1}`, `{"message": 0, "chars": 210000}` or `{"tokens": 12345}`. The checkpoint at the boundary is pinned, so 20 questions cost one read of the document. One pinned prefix at a time per engine; needs `--prompt-cache 3` or more; a malformed field is a 400. See [RESEARCH_RUNS.md](RESEARCH_RUNS.md). |
 | `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. **On a PC with a lot of RAM the 8192 MiB is not the end (0.2.21.2):** Control passes the same option itself at each start of a Qwen engine when the start sets none of the cache options, from the RAM it sees before the model loads: 40% of (free RAM minus the model file minus 4 GiB minus the floor), but at most a quarter of the PC's RAM and 128 GiB, in steps of 256, and only when that is above 8192 MiB (a PC of 32 GiB or less, or a model that fills the RAM, is left to the engine as before). The server prints `[strata] conversation cache: N MiB of this PC's ...`. The engine still refuses a park that would leave less than the floor free. `--conversation-cache-mib N` in the run config's `args` (0 included), `--prompt-cache 0` or `--conversation-cache-slots 0` keep their meaning, and `STRATA_NO_AUTO_CONVERSATION_CACHE=1` in the environment leaves the sizing to the engine. It preserves histories; it does not run requests at once. With more clients taking turns than slots, the oldest parked conversation leaves and that client reads its whole prompt again when it returns ([measured with eight agents](#history--older-measurements)). |
 | `--conversation-cache-min-tokens N` | Park only conversations of at least N tokens, so short side requests do not evict a long conversation. Default `0` (park all). |
-| `NCGEN` / `NCGENI` (engine line, opt-in) | A `GEN` / `GENI` that reads its whole prompt again and leaves no conversation the next request continues from; the conversation it replaces is parked, so the `GEN` after it resumes where it stopped. For a server that mixes side requests (a title, a summary, a probe) into a chat. See [BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve). |
+| `NCGEN` / `NCGENI` (engine line, opt-in) | A `GEN` / `GENI` that reads its whole prompt again and leaves no conversation the next request continues from; the conversation it replaces is parked, so the `GEN` after it resumes where it stopped. For a client that writes the engine's lines directly and mixes side requests (a title, a summary, a probe) into a chat; the HTTP server's `/NC` address no longer sends them (it answers without the thinking and uses the cache like the plain address). See [BATCHING.md](BATCHING.md#a-request-that-does-not-use-the-conversation-cache-serve). |
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |

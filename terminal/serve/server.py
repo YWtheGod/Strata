@@ -5,10 +5,9 @@
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
-`/NC/v1/chat/completions` and `/NC/v1/messages` answer the same two on a second address, send the engine `NCGEN`
-instead of `GEN` (that request reads its whole prompt again and leaves its conversation out of the cache, so a side
-question between the turns of a chat costs only its own prompt read - docs/BATCHING.md), and answer with the thinking
-off whatever the client asked for (`nc_without_thinking`): an /NC query returns the answer, not a hidden thinking.
+`/NC/v1/chat/completions` and `/NC/v1/messages` answer the same two on a second address: the same requests, the same
+`GEN` line and the same conversation cache as the plain address, and the thinking off whatever the client asked for
+(`nc_without_thinking`): an /NC query returns the answer, not a hidden thinking.
 Image generation (optional, when the config has an "images" section): POST /v1/images/generations (OpenAI's shape,
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
@@ -969,20 +968,6 @@ class ConvCacheLog:
         return dict(self.state)
 
 
-def conversation_cache_note(start_text: str) -> str:
-    """What a start says when the engine has no conversation cache: /NC keeps a chat's cache only by parking the
-    conversation it displaces, and a cache that is off has nowhere to park it - so the chat's next turn reads its whole
-    prompt again, which looks like /NC having broken the cache.  The engine says why in the line this reads
-    ("strata serve: conversation cache off: not enough free RAM to park conversations"): empty for a cache the engine
-    sized itself, one given with --conversation-cache-mib, and an engine too old to say anything."""
-    if "conversation cache off" not in start_text:
-        return ""
-    return ("/NC: the engine has no conversation cache (not enough free RAM to park a conversation), so an /NC request "
-            "cannot keep the chat's cache: the chat's next turn reads its whole prompt again. Give it room with "
-            "--conversation-cache-mib N and, on a PC with little free RAM, a lower --conversation-cache-min-free-mib N "
-            "in the run config's args")
-
-
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -1249,10 +1234,6 @@ class StrataEngine:
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
-        if log:                             # /NC keeps a chat's cache by parking it: say when this start has no cache
-            nc_note = conversation_cache_note(start_log_text(log, log_start))
-            if nc_note:
-                print(f"[strata] {nc_note}", flush=True)
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
@@ -1742,18 +1723,6 @@ class StrataEngine:
                 or getattr(self, "ling32_engine", False) or getattr(self, "nemochonk_engine", False) or prompt_len <= orig_len):
             return ""
         return f" pen_from={orig_len - 1}"
-
-    @staticmethod
-    def gen_word(cancel) -> str:
-        """The word that opens the engine's generate line: GEN, or NCGEN for an answer that came in on the server's
-        /NC address (`make_handler` sets the flag on this request's cancel token). The engine reads NCGEN exactly as it
-        reads GEN - the same max_new, the same sampling keys, the same token ids, and GENI's picture file after NCGENI
-        (src/program/generate.cpp) - and the one difference is what it may lean on: NCGEN reads its whole prompt again,
-        takes no live session, checkpoint or parked conversation as a start, saves no turn checkpoints, and leaves
-        behind a conversation that a later request neither restores nor parks, while the conversation it displaced does
-        park. So a side request (a title, a classify, another client's chat) mixed into a serving chat no longer costs
-        that chat its prompt: the GEN after an NCGEN resumes where the chat stopped, instead of reading it over."""
-        return "NCGEN" if getattr(cancel, "_strata_nocache", False) else "GEN"
 
     @staticmethod
     def _penalty_keys(sampling: dict) -> str:
@@ -2750,8 +2719,7 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    word = self.gen_word(cancel)              # GEN, or NCGEN for an answer that came in on /NC
-                    head = f"{word}I {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"{word} {left}{leg_keys()}{pf}"
+                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -3570,13 +3538,12 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        word = self.gen_word(cancel)                              # GEN, or NCGEN for an answer that came in on /NC
-        head = f"{word}I {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"{word} {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
-            head = f"{word} 0 prefill=1"
+            head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
@@ -9245,6 +9212,8 @@ def nc_without_thinking(req: dict) -> None:
     API's "reasoning": {"effort": ...}, the vLLM / llama.cpp convention's "chat_template_kwargs", Anthropic's
     "thinking" (and the level in its "output_config") - so every reader below maps the request onto its family's own
     "off" kwargs (serve.frontend.effort_kwargs writes them): the answer a client that asked for "none" itself gets.
+    A family whose template has no off switch gets the closest level it has: "none" renders as that template's
+    lowest thinking (Muse-Glimmer's is "low"), the least thinking the pack can express.
     Covered are the messages a client sends the level in; a budget it sends is left in place, since a reply that does
     not think has no thinking to spend it on (Service.run reads one only while the parser is in its reasoning state).
 
@@ -9319,7 +9288,7 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            self.nc = False                            # a kept-alive connection starts each request uncached-flagged
+            self.nc = False                            # a kept-alive connection starts each request not on /NC
             self._sse_writer = None
             self._raw_wfile = None
             try:
@@ -9342,14 +9311,11 @@ def make_handler(svc: Service):
             handler below sees exactly the path it always saw and answers the same way - the page, /v1/models,
             /v1/chat/completions, /v1/messages, /v1/responses, and their errors.
 
-            What it does change is one flag on this request (`self.nc`), which the answer path hands to the engine: a
-            request that came in on /NC is sent as NCGEN / NCGENI instead of GEN / GENI, the same generation that reads
-            its whole prompt again and leaves the engine's conversation cache alone, so the next GEN resumes the
-            conversation it interrupted (src/program/generate.cpp).
-
-            The same flag is what turns the thinking off on this address: a request that answers with the model's text
-            is answered without it (`nc_without_thinking`, applied where its body is read), so a side question between
-            the turns of a chat costs one prompt read and its answer, never a hidden thinking as well."""
+            What it does change is one flag on this request (`self.nc`): a request that answers with the model's text
+            is answered without the thinking (`nc_without_thinking`, applied where its body is read), so an /NC query
+            returns the answer, not a hidden thinking.  Everything else is the plain address's: the same `GEN` line to
+            the engine, leaning on the same conversation cache, answered by the same model whatever name the request
+            carries."""
             if self.path == "/NC":
                 self.path = "/"                        # the address itself, typed into a browser: the same page
             elif self.path.startswith("/NC/"):
@@ -9360,13 +9326,8 @@ def make_handler(svc: Service):
             return True
 
         def _cancel(self) -> threading.Event:
-            """This request's cancel token, which is also where its /NC flag lives: `StrataEngine.gen_word` reads
-            `_strata_nocache` off it when it builds the engine line.  The flag is per request, so a request on the
-            plain address never carries one and nothing has to be cleared between requests."""
-            cancel = threading.Event()
-            if self.nc:
-                cancel._strata_nocache = True
-            return cancel
+            """This request's cancel token."""
+            return threading.Event()
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun

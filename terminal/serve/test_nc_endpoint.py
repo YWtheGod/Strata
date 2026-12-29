@@ -4,12 +4,11 @@
 the page, /v1/models, /health, /v1/chat/completions, /v1/messages, the /v1/v1 alias, and the same 404 for a route that
 does not exist. The prefix is taken off before any route looks at the path, so nothing below it has to know about it.
 
-What differs is two things, both keyed on the /NC prefix: the word the answer path sends to the engine (a request that
-came in on /NC is sent as NCGEN instead of GEN, NCGENI instead of GENI - it reads its whole prompt again and leaves the
-engine's conversation cache alone, so the GEN after it resumes the conversation it interrupted), and the thinking (off,
-whatever level the client asked for, on every route that answers with the model's own text). The tests check that the
-two addresses answer the same routes, that only /NC marks the request, and that an /NC answer is the one the plain
-address gives a client that asks for the thinking off - never a hidden thinking of its own.
+What differs is one thing, keyed on the /NC prefix: the thinking (off, whatever level the client asked for, on every
+route that answers with the model's own text). Everything else is the plain address's - the request goes to the engine
+as the same `GEN` / `GENI` and leans on the same conversation cache, so an /NC request is cached like any other. The
+tests check that the two addresses answer the same routes, that both ask the engine the same word, and that an /NC
+answer is the one the plain address gives a client that asks for the thinking off - never a hidden thinking of its own.
 
     python -m unittest serve.test_nc_endpoint -v
 """
@@ -19,7 +18,6 @@ import http.client
 import json
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,25 +32,11 @@ ROOT = Path(__file__).resolve().parents[1]
 REPLY = "<think>\nhm\n</think>\n\nhello from the mock"
 
 
-class FlaggingEngine(MockEngine):
-    """MockEngine, keeping the no-cache flag that every generation was handed its cancel token with, in order."""
-
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.lock = threading.Lock()
-        self.flags: list[bool] = []
-
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        with self.lock:
-            self.flags.append(getattr(cancel, "_strata_nocache", False))
-        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
-
-
 class NcEndpoint(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
-        cls.engine = FlaggingEngine(tok, REPLY, max_context=4096)
+        cls.engine = MockEngine(tok, REPLY, max_context=4096)
         cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.port = cls.httpd.server_address[1]
@@ -193,16 +177,6 @@ class NcEndpoint(unittest.TestCase):
     def test_a_model_route_under_the_prefix_still_reaches_its_route(self):
         self.assertEqual(self.call("GET", "/NC/v1/models/strata"), self.call("GET", "/v1/models/strata"))
 
-    # ------------------------------------------------------------------ only /NC marks the request
-    def test_nc_marks_the_request_and_the_plain_address_does_not(self):
-        with self.engine.lock:
-            self.engine.flags.clear()
-        self.call("POST", "/v1/chat/completions", self.body())
-        self.call("POST", "/NC/v1/chat/completions", self.body())
-        self.call("POST", "/v1/chat/completions", self.body())
-        with self.engine.lock:
-            self.assertEqual(self.engine.flags, [False, True, False])
-
 
 FAKE_ENGINE = r'''import pathlib, sys
 log = pathlib.Path(sys.argv[sys.argv.index("--log") + 1])
@@ -211,7 +185,7 @@ for line in sys.stdin:
     if line.startswith("QUIT"):
         break
     parts = line.split()
-    if not parts or parts[0] not in ("GEN", "GENI", "NCGEN", "NCGENI", "BGEN"):
+    if not parts or parts[0] not in ("GEN", "GENI", "BGEN"):
         continue
     with log.open("a", encoding="utf-8") as f:
         f.write(parts[0] + "\n")
@@ -221,9 +195,9 @@ for line in sys.stdin:
 
 
 class NcWordOnTheLine(unittest.TestCase):
-    """The word reaches a real engine process: /NC asks NCGEN, the plain address asks GEN.  The fake engine says no
-    batch slots (READY without "batch"), so every request takes the solo path - the batch path keeps its BGEN line,
-    since the engine has no NCGEN form of it (src/program/generate.cpp: "NCGEN" only where the line was not rewritten)."""
+    """The word reaches a real engine process: both addresses ask the same `GEN` - /NC has no no-cache form any more,
+    it differs from the plain address only in the thinking.  The fake engine says no batch slots (READY without
+    "batch"), so every request takes the solo path - the batch path keeps its BGEN line."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -258,42 +232,12 @@ class NcWordOnTheLine(unittest.TestCase):
     def words(self):
         return self.log.read_text(encoding="utf-8").split() if self.log.exists() else []
 
-    def test_the_address_decides_the_word_of_every_request(self):
+    def test_both_addresses_ask_the_engine_the_same_word(self):
         for path in ("/v1/chat/completions", "/NC/v1/chat/completions", "/v1/chat/completions",
                      "/NC/v1/messages", "/v1/messages"):
             self.assertEqual(self.ask(path), 200, path)
-        self.assertEqual(self.words(), ["GEN", "NCGEN", "GEN", "NCGEN", "GEN"],
-                         "the word the engine was handed, in order")
-
-    def test_the_flag_belongs_to_the_request_not_the_engine(self):
-        """Two cancel tokens of the same engine, one flagged: the word is this request's, so requests on the two
-        addresses side by side never mark each other (and nothing has to be cleared between them)."""
-        plain, nc = threading.Event(), threading.Event()
-        nc._strata_nocache = True
-        self.assertEqual((StrataEngine.gen_word(plain), StrataEngine.gen_word(nc),
-                          StrataEngine.gen_word(plain)), ("GEN", "NCGEN", "GEN"))
-
-
-class ConversationCacheNote(unittest.TestCase):
-    """A start whose engine has no conversation cache says what that costs /NC: without a cache nothing can park the
-    conversation an /NC request displaces, so the chat's next turn reads its whole prompt again.  A start with a cache
-    (sized by the engine, or given with --conversation-cache-mib) says nothing: /NC works as the docs promise there."""
-
-    OFF = ("strata serve: K/V streaming: 32768 of 131072 cells per QSA layer in VRAM\n"
-           "strata serve: conversation cache off: not enough free RAM to park conversations "
-           "(--conversation-cache-mib N asks for one anyway)\n")
-
-    def test_a_start_without_a_conversation_cache_warns(self):
-        note = srv.conversation_cache_note(self.OFF)
-        self.assertTrue(note)
-        self.assertIn("/NC", note)
-        self.assertIn("conversation-cache-mib", note)
-
-    def test_a_start_with_a_cache_says_nothing(self):
-        for text in ("",
-                     "strata serve: conversation cache sized from the free RAM: 7168 MiB for up to 4 parked conversations\n",
-                     "strata serve: conversation cache: parked 51 tokens in 44.1 ms; parked=1 bytes=236926940\n"):
-            self.assertEqual(srv.conversation_cache_note(text), "", text)
+        self.assertEqual(self.words(), ["GEN"] * 5,
+                         "the word the engine was handed, in order: /NC leans on the cache like the plain address")
 
 
 if __name__ == "__main__":

@@ -859,6 +859,11 @@ turns of a chat. Without it, the side request overwrites the session and the cha
 it, one request pays for its own prefill and the chat keeps its place. Nothing else changes: `GEN` and `GENI` behave
 as before when no `NCGEN` has come, and `--conversation-cache-*`, `--prompt-cache` and the SSD tier keep their meaning.
 
+The HTTP server's `/NC` address no longer sends `NCGEN`: the conversation cache keeps several conversations side by
+side, and `/NC` is now the plain address with the thinking forced off (`nc_without_thinking`, in DETAILS.md) — the
+same `GEN`, the same cache. `NCGEN` stays an engine line for whoever writes the engine's stdin directly (the gate
+tool below).
+
 **What the chat's place costs.** Keeping it means parking the conversation the `NCGEN` displaces, and a park is host
 RAM: about 0.9 GiB plus the K/V of the tokens parked (14.2 KiB a token with `--kv int8` on Qwen3.8-Flash-Next), plus
 about 113 MiB for every turn checkpoint the image carries. A 60K-token chat with `--prompt-cache 2` parks in a
@@ -866,7 +871,7 @@ about 113 MiB for every turn checkpoint the image carries. A 60K-token chat with
 
 | Setting | What it does | When it is wrong |
 | --- | --- | --- |
-| `--conversation-cache-mib N` | the RAM budget for parked conversations; the engine sizes it from the free RAM itself and turns it **off** when little is left after the model loads | a 47 GiB model on a 64 GB PC leaves about 2 GiB: the automatic budget is 0, so nothing parks and every `NCGEN` loses the chat (the server says so at start, `[strata] /NC: the engine has no conversation cache ...`) |
+| `--conversation-cache-mib N` | the RAM budget for parked conversations; the engine sizes it from the free RAM itself and turns it **off** when little is left after the model loads | a 47 GiB model on a 64 GB PC leaves about 2 GiB: the automatic budget is 0, so nothing parks and every `NCGEN` loses the chat |
 | `--conversation-cache-min-free-mib N` | the RAM a park must leave free (default 2560) | the floor above the model's size can be larger than the park needs, and the engine refuses it ("skip parking (physical RAM admission …)") |
 | `--prompt-cache N` | how many conversation checkpoints are kept, each ~113 MiB, in the live session and in a park | 16 of them make the live session and the image larger than a small PC can park |
 

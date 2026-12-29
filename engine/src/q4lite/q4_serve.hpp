@@ -8,9 +8,10 @@
 //   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N] id,id,...
 //                          (Ling's keys plus min_p / penalty_* / pen_from of the Flash-Next engine; `thinking`, pcie_frac, spec_min_p, prefill_pipe are accepted and ignored;
 //                          image=<path> is refused with ERR image: the picture reader is not built yet.)
-//                          NCGEN ...  the same line with the no-cache flag (terminal/serve/server.py's /NC address): it reads its whole prompt and
+//                          NCGEN ...  the same line with the no-cache flag: it reads its whole prompt and
 //                          nothing it leaves is reused by the next request.  There is no conversation cache here to park into, so the next
 //                          GEN reads its whole prompt too (the Strata engine's NCGEN, minus the parked state).
+//                          (terminal/serve/server.py no longer sends NCGEN: its /NC address answers the plain GEN.)
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
@@ -155,7 +156,7 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
-    bool nocache = false;      // NCGEN: GEN carrying the /NC no-cache flag (the server's second address, terminal/serve/server.py::gen_word)
+    bool nocache = false;      // NCGEN: GEN carrying the no-cache flag (an engine line; the server's /NC address no longer sends it)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -427,7 +428,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
-        // ---- NCGEN: a request that does not lean on what the session holds (terminal/serve/server.py's /NC address).  There is
+        // ---- NCGEN: a request that does not lean on what the session holds (an engine line; the HTTP server's /NC
+        // address no longer sends it - it answers the plain GEN, with the thinking off).  There is
         // no conversation cache to park into here (one resident state, prefix reuse only), so the no-cache request reads its
         // whole prompt and the request after it reads its own whole prompt again - the same two rules the Strata engine's
         // NCGEN applies around its park (src/program/generate.cpp), without a state to restore.
