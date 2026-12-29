@@ -30,7 +30,9 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.  It is written as
+`<out>.part` and renamed to `<out>` once whole, so a run stopped part way never leaves a short file under the name
+setup reuses.
 """
 from __future__ import annotations
 import sys
@@ -40,6 +42,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -174,10 +177,24 @@ def main() -> int:
     trunk = block_count - n_mtp
     if n_mtp <= 0:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
+    # #8110: refuse a partial multi-part split shard whose trunk layers were cut across multiple files
+    if trunk >= 4:
+        seen_layers = {int(m.group(1)) for t in r.tensors if (m := re.match(r"^blk\.(\d+)\.", t.name))}
+        missing_layers = [i for i in range(trunk) if i not in seen_layers]
+        if missing_layers:
+            split_count = int(meta.get("split.count") or 0)
+            if split_count > 1:
+                print("this file has %d parts, join them first (missing trunk layers %s)"
+                      % (split_count, ", ".join(str(x) for x in missing_layers[:6])))
+            else:
+                print("incomplete model file: missing trunk layers %s"
+                      % (", ".join(str(x) for x in missing_layers[:6]),))
+            return 1
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
 
-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
+    staged = a.out + ".part"
+    w = gguf.GGUFWriter(staged, arch="qwen4exp")
     w.data_alignment = r.alignment
     written = transcoded = kept_iq1s = 0
     for key, f in r.fields.items():
@@ -230,8 +247,12 @@ def main() -> int:
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
-    w.write_tensors_to_file()
+    try:
+        w.write_tensors_to_file(progress=True)
+    except TypeError:
+        w.write_tensors_to_file()
     w.close()
+    os.replace(staged, a.out)
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
              ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))
