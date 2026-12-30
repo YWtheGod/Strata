@@ -18,11 +18,20 @@
 #   .\build_vision_reader_pgo.ps1                 # all steps
 #   .\build_vision_reader_pgo.ps1 -Step cpu1      # one step (cpu1 | cpucollect | cpu2 | hip1 | hipcollect | hip2)
 #   .\build_vision_reader_pgo.ps1 -Step all -DryRun
+#
+# Non-PGO lane (-NoPgo, added 2026-12-31 for the owner's standing update policy: non-PGO everywhere, vision included):
+# no instrumentation, no profile collection/merge, no -fprofile-use.  Same sources, compiler, machine flags and
+# outputs as the stage-2 readers, just without profiles; build folders <Work>\vision-pgo\{cpu-nopgo,hip-nopgo}.
+#   .\build_vision_reader_pgo.ps1 -NoPgo              # both readers, non-PGO
+#   .\build_vision_reader_pgo.ps1 -NoPgo -Step cpu    # only strata-vision.exe
+#   .\build_vision_reader_pgo.ps1 -NoPgo -Step hip    # only strata-vision-hip.exe
+#   .\build_vision_reader_pgo.ps1 -NoPgo -DryRun
 param(
     [string]$Step = 'all',
     [int]$Repeat = 3,
     [int]$Threads = 6,
     [int]$MaxTokens = 1024,
+    [switch]$NoPgo,
     [switch]$DryRun
 )
 . (Join-Path $PSScriptRoot 'paths.ps1')
@@ -42,6 +51,8 @@ $Cpu1 = Join-Path $VRoot 'cpu1'
 $Cpu2 = Join-Path $VRoot 'cpu2'
 $Hip1 = Join-Path $VRoot 'hip1'
 $Hip2 = Join-Path $VRoot 'hip2'
+$CpuNp = Join-Path $VRoot 'cpu-nopgo'
+$HipNp = Join-Path $VRoot 'hip-nopgo'
 $ProfTool = Join-Path $ROCM 'lib\llvm\bin\llvm-profdata.exe'
 $CollectPy = Join-Path $PSScriptRoot 'vision_collect.py'
 $MmFlash = 'D:\Models\Strata-data\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf'
@@ -70,23 +81,35 @@ if (-not $RocmBin) { $RocmBin = Get-ChildItem (Join-Path $StrataRoot 'components
     Where-Object { Test-Path (Join-Path $_ 'hipblas.dll') } | Select-Object -First 1 }
 if (-not $RocmBin) { Fail 'no rocm\bin with hipblas.dll found in the installed engine packages' }
 
-$plan = @(
-    ('cpu1       configure + build strata-vision (stage 1: -fprofile-generate, -march=znver4) -> ' + (Join-Path $Cpu1 'bin\strata-vision.exe')),
-    ('cpucollect encode ' + $Image + ' with both mmprojs (' + $Repeat + ' repeats, threads ' + $Threads + ', max-tokens ' + $MaxTokens + ') -> ' + $ProfCpu + '\combined.profdata'),
-    ('cpu2       configure + build strata-vision (stage 2: -fprofile-use) -> ' + (Join-Path $Cpu2 'bin\strata-vision.exe')),
-    ('hip1       configure + build strata-vision-hip (stage 1: -fprofile-generate host, gfx1101) -> ' + (Join-Path $Hip1 'bin\strata-vision-hip.exe')),
-    ('hipcollect encode ' + $Image + ' on the GPU with both mmprojs (' + $Repeat + ' repeats, threads ' + $Threads + ', max-tokens ' + $MaxTokens + ') -> ' + $ProfHip + '\combined.profdata'),
-    ('hip2       configure + build strata-vision-hip (stage 2: -fprofile-use) -> ' + (Join-Path $Hip2 'bin\strata-vision-hip.exe'))
-)
+if ($NoPgo) {
+    $plan = @(
+        ('cpu        configure + build strata-vision (non-PGO, -march=znver4) -> ' + (Join-Path $CpuNp 'bin\strata-vision.exe')),
+        ('hip        configure + build strata-vision-hip (non-PGO, gfx1101) -> ' + (Join-Path $HipNp 'bin\strata-vision-hip.exe'))
+    )
+} else {
+    $plan = @(
+        ('cpu1       configure + build strata-vision (stage 1: -fprofile-generate, -march=znver4) -> ' + (Join-Path $Cpu1 'bin\strata-vision.exe')),
+        ('cpucollect encode ' + $Image + ' with both mmprojs (' + $Repeat + ' repeats, threads ' + $Threads + ', max-tokens ' + $MaxTokens + ') -> ' + $ProfCpu + '\combined.profdata'),
+        ('cpu2       configure + build strata-vision (stage 2: -fprofile-use) -> ' + (Join-Path $Cpu2 'bin\strata-vision.exe')),
+        ('hip1       configure + build strata-vision-hip (stage 1: -fprofile-generate host, gfx1101) -> ' + (Join-Path $Hip1 'bin\strata-vision-hip.exe')),
+        ('hipcollect encode ' + $Image + ' on the GPU with both mmprojs (' + $Repeat + ' repeats, threads ' + $Threads + ', max-tokens ' + $MaxTokens + ') -> ' + $ProfHip + '\combined.profdata'),
+        ('hip2       configure + build strata-vision-hip (stage 2: -fprofile-use) -> ' + (Join-Path $Hip2 'bin\strata-vision-hip.exe'))
+    )
+}
 if ($DryRun) {
-    Say "DRY RUN - plan (Step=$Step):"
+    Say ("DRY RUN - plan (Step=$Step" + $(if ($NoPgo) { ', non-PGO' } else { ', PGO two-stage' }) + "):")
     $plan | ForEach-Object { Say ('  ' + $_) }
     Say ('  rocm\bin for the GPU reader runs : ' + $RocmBin)
-    Say ('  llvm-profdata                     : ' + $ProfTool + ' (' + (Test-Path $ProfTool) + ')')
+    if (-not $NoPgo) { Say ('  llvm-profdata                     : ' + $ProfTool + ' (' + (Test-Path $ProfTool) + ')') }
     exit 0
 }
 
-foreach ($d in @($VRoot, $RunDir, $ProfCpu, $ProfHip)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+if ($NoPgo) {
+    if ($Step -notin @('all', 'cpu', 'hip')) { Fail "-NoPgo takes -Step all, cpu or hip (got '$Step'; the PGO step names belong to the default lane)" }
+    foreach ($d in @($VRoot)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+} else {
+    foreach ($d in @($VRoot, $RunDir, $ProfCpu, $ProfHip)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+}
 
 # --- toolchain environment (same as build_hip_pgo1.ps1) ------------------------------------------------
 cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
@@ -98,7 +121,7 @@ $env:ROCM_PATH = $ROCM
 $env:PATH = "$ROCM\bin;$ROCM\lib\llvm\bin;$env:PATH"
 
 function Invoke-CpuBuild([string]$Bin, [string]$ProfileFlag) {
-    $hostF = "$base $ProfileFlag"
+    $hostF = ("$base $ProfileFlag").Trim()
     $cargs = @('-G', 'Ninja', '-S', $SRC, '-B', $Bin,
         '-DCMAKE_BUILD_TYPE=Release',
         "-DCMAKE_C_COMPILER=$ROCMF/lib/llvm/bin/clang.exe",
@@ -120,7 +143,7 @@ function Invoke-CpuBuild([string]$Bin, [string]$ProfileFlag) {
 }
 
 function Invoke-HipBuild([string]$Bin, [string]$HostFlag) {
-    $hostF = "$base $HostFlag"
+    $hostF = ("$base $HostFlag").Trim()
     $hipF = "--rocm-path=$ROCMF --rocm-device-lib-path=$ROCMF/lib/llvm/amdgcn/bitcode $base"
     $cargs = @('-G', 'Ninja', '-S', $SRC, '-B', $Bin,
         '-DCMAKE_BUILD_TYPE=Release',
@@ -174,6 +197,22 @@ function Invoke-Collect([string]$Kind, [string]$Exe, [string]$ProfileDir, [bool]
 }
 
 function Get-Step([string]$Name) { return ($Step -eq 'all' -or $Step -eq $Name) }
+
+if ($NoPgo) {
+    # The owner's standing lane (2026-12-31): both readers built from this checkout with no instrumentation and no profile data.
+    if (Get-Step 'cpu') {
+        Invoke-CpuBuild $CpuNp ''
+        $ninja = Join-Path $CpuNp 'build.ninja'
+        Say ("non-PGO check: -fprofile-generate lines={0}  -fprofile-use lines={1}" -f (Select-String -Path $ninja -Pattern 'fprofile-generate').Count, (Select-String -Path $ninja -Pattern 'fprofile-use').Count)
+    }
+    if (Get-Step 'hip') {
+        Invoke-HipBuild $HipNp ''
+        $ninja = Join-Path $HipNp 'build.ninja'
+        Say ("non-PGO check: -fprofile-generate lines={0}  -fprofile-use lines={1}" -f (Select-String -Path $ninja -Pattern 'fprofile-generate').Count, (Select-String -Path $ninja -Pattern 'fprofile-use').Count)
+    }
+    Say 'DONE (non-PGO: no profile was generated, collected or used)'
+    exit 0
+}
 
 if (Get-Step 'cpu1') {
     $pg = '-fprofile-generate=' + ($ProfCpu -replace '\\', '/') + ' -fprofile-update=atomic'
